@@ -5,8 +5,21 @@ its four Q-Link knobs and its data wheel. Original code (GPL-3.0-or-later, `LICE
 familiar one of modern digital polysynths: three oscillators per voice, two filters, three envelopes, three LFOs and a
 modulation matrix. No third-party code, samples or wavetables: the twelve wavetables are computed when the plugin loads.
 
-Status: **MVP, offline only** (2026-11-02). It builds for Gen1 (armv7) and Gen2 (aarch64) and passes the host tests;
-nothing has run on a device yet. See `TESTING.md`.
+Status: **0.1.1, offline only** (2026-11-29: 0.1.1 is 0.1.0 packaged for MPC OS 3.10.1, with a `plugin.json` and a
+`-mpc-sdk.zip`; no sound change). It builds for Gen1 (armv7) and Gen2 (aarch64) and passes the host tests; nothing has run
+on a device yet. See `TESTING.md`.
+
+## Install
+- **MPC OS 3.10.1 and later** (Menu > Preferences > Enhancements: "Enable Enhancements" and "External Plugin Support" on):
+  unzip `Osmium-<version>-mpc-sdk.zip` on a computer and copy its folder `bastienstefani - VST - Osmium` into the `VST2 Plugins`
+  folder of the MPC's internal drive (`/sdcard/VST2 Plugins/` on Gen1, `/nvme/VST2 Plugins/` on a Live III; make the
+  folder if it is not there), then restart MPC. The folder holds both builds (`osmium-arm32.so`, `osmium-arm64.so`) and a
+  `plugin.json` that tells MPC which one to load. With root SSH, the per-CPU zip's `install.sh` does the same (on 3.10.1+
+  it installs into `VST2 Plugins` when the drive has that folder; `-t "/sdcard/VST2 Plugins"` makes sure).
+- **MPC OS 3.9.1 and earlier:** `Osmium-<version>-mpc-armv7.zip` (Gen1) or `-mpc-aarch64.zip` (Gen2): `sh install.sh` as root
+  (into `/sdcard/Synths`, registered in `MPC.settings`), or drop the zip into the desktop installer app.
+- **Moving to `VST2 Plugins` from an install in `Synths`:** remove `/sdcard/Synths/bastienstefani - VST - Osmium`. MPC OS
+  3.10.1 draws an old `Synths` copy's skin over the `VST2 Plugins` one (docs/NOTES.md, 2026-11-02).
 
 ## Sound engine
 Per voice (8 voices, poly, mono or legato, glide):
@@ -88,6 +101,7 @@ tools/release.py --so $B/osmium.so --skin "$B/skin/bastienstefani - VST - Osmium
   --about "Eight-voice wavetable and VA synth for 4-knob MPCs."
 tools/release.py --so $B/aarch64/osmium.so ... (same arguments)
 tools/catalog_check.py dist/Osmium-0.1.0-mpc-armv7.zip --catalog
+tools/sdk_zip.py dist/Osmium-0.1.0-mpc-sdk.zip dist/Osmium-0.1.0-mpc-armv7.zip dist/Osmium-0.1.0-mpc-aarch64.zip   # MPC OS 3.10.1
 ```
 
 From CI: `.github/workflows/osmium-release.yml` runs on every push that changes `ports/osmium/` (branches `iridum` and

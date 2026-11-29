@@ -2,7 +2,7 @@
   "name": "Osmium",
   "vendor": "bastienstefani",
   "uid": "OsmM",
-  "version": 100,
+  "version": 110,
   "so": "osmium.so",
   "params": "params.json",
   "layout": "layout.conf",

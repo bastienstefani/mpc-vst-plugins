@@ -44,7 +44,7 @@ jobs:
       version: ${{ needs.meta.outputs.version }}
       # the tools are checked out from open-mpc/mpc-vst-plugins at this commit (its main merged into iridum; ports/osmium
       # changes no tool), while the port itself builds from this repo's own checkout
-      tools_ref: 35257c5cfab2d5b8a2ef3f75a98fe1cb00b669d5
+      tools_ref: 2f9e345b9702db78b5a2bc25a1250fe01d250d1a
       vst_dir: ports/osmium/vst
       build: ports/osmium/build.sh
       about: Eight-voice wavetable and VA synth for 4-knob MPCs (Live II, One, Key 37) with three oscillators, two filters, three envelopes, three LFOs, a 16-slot mod matrix, chorus and delay. Not yet tested on a device.

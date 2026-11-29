@@ -10,7 +10,15 @@ Xfer Records. Runs on a computer, from a checkout of this repository (it reads P
                       DIR/wavetables/serum2/, and the preset asks Philtre for it by name (a built-in table stands in
                       while the file is not in Philtre's wavetables/ folder)
     --source ID=NAME  name a Serum mod source by its number (see the report), e.g. --source 21=Random
-    --synths PATH     the MPC's Synths folder, for the .xpl's plugin path (default /sdcard/Synths)
+    --reference FILE  a preset saved on your MPC from Philtre (plugin window, disk icon): its plugin line (the exact path
+                      MPC knows Philtre by) goes into every preset. The sure way: MPC refuses a preset ("not for this
+                      plugin") whose path differs from the installed plugin's, and the path differs per device and install
+    --mpc-os VERSION  without --reference: 3.10 (default; 3.10.1 and later, Philtre in "VST2 Plugins") or 3.9 (3.9.1 and
+                      earlier, Philtre in "Synths")
+    --synths PATH     without --reference: the folder that holds Philtre's folder (default /sdcard/VST2 Plugins for 3.10,
+                      /sdcard/Synths for 3.9; Gen2 internal drive: /nvme/VST2 Plugins)
+    --so NAME         without --reference: the plugin file's name (default philtre.so, as install.sh and the per-CPU
+                      zips put it; philtre-arm32.so / philtre-arm64.so when the folder came from the -mpc-sdk.zip)
     --dump            print a preset's fields ("path = value") instead of converting it
     -q                no report on the terminal (it is still written to the file)
 
@@ -1034,9 +1042,35 @@ WIN_HINT = ("on Windows, a quoted path must not end with a backslash: '...\\Tabl
             "(the backslash escapes the closing quote and joins the next argument)")
 
 
+PLUGIN_RE = re.compile(r"<PLUGIN\b[^>]*/>", re.S)
+
+
+def new_os(v):
+    """MPC OS 3.10.1 and later keep plugins in "VST2 Plugins"."""
+    n = [int(x) for x in v.split(".")]
+    return n[:2] >= [3, 10]
+
+
+def reference_plugin_line(path, uid):
+    """The <PLUGIN .../> element of a Philtre preset saved on the MPC (its file= is the path MPC knows Philtre by)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(1 << 20)
+    except OSError as e:
+        sys.exit("--reference: %s" % e)
+    m = PLUGIN_RE.search(text)
+    if not m:
+        sys.exit("--reference: %s has no <PLUGIN .../> line: save a preset from Philtre's window on the MPC" % path)
+    u = re.search(r'\buid="([0-9A-Fa-f]+)"', m.group(0))
+    if not u or int(u.group(1), 16) != uid:
+        sys.exit("--reference: %s is not a Philtre preset (its uid is %s, Philtre's is %08x)"
+                 % (path, u.group(1) if u else "missing", uid))
+    return m.group(0)
+
+
 def main(argv):
-    args, opts = [], {"out": "philtre-import", "sources": {}, "synths": "/sdcard/Synths", "quiet": False,
-                      "tables_copied": {}}
+    args, opts = [], {"out": "philtre-import", "sources": {}, "synths": None, "quiet": False, "tables_copied": {},
+                      "mpc_os": "3.10", "so": None, "reference": None}
     it = iter(argv)
     dump = False
     for a in it:
@@ -1046,6 +1080,15 @@ def main(argv):
             opts["tables"] = next(it)
         elif a == "--synths":
             opts["synths"] = next(it).rstrip("/")
+        elif a == "--mpc-os":
+            v = next(it)
+            if not re.match(r"^(2|3)(\.\d+)*$", v):
+                sys.exit("--mpc-os: a version such as 3.10.1 or 3.9.1")
+            opts["mpc_os"] = v
+        elif a == "--so":
+            opts["so"] = next(it)
+        elif a == "--reference":
+            opts["reference"] = next(it)
         elif a == "--source":
             sid, _, name = next(it).partition("=")
             name = SOURCE_ALIASES.get(name.strip().lower(), name.strip())
@@ -1088,8 +1131,10 @@ def main(argv):
             sys.exit("not a path: %s\n%s" % (f, WIN_HINT))
     info = vst_info()
     skin = "%s - VST - %s" % (info["vendor"], info["name"])
-    so_path = "%s/%s/%s" % (opts["synths"], skin, info["so"])
     uid = int.from_bytes(info["uid"].encode(), "big")
+    plugin_line = reference_plugin_line(opts["reference"], uid) if opts["reference"] else None
+    synths = opts["synths"] or ("/sdcard/VST2 Plugins" if new_os(opts["mpc_os"]) else "/sdcard/Synths")
+    so_path = "%s/%s/%s" % (synths, skin, opts["so"] or info["so"])
     os.makedirs(os.path.join(opts["out"], "Presets"), exist_ok=True)
     report, n_ok, names = [], 0, set()
     for f in presets_in(args):
@@ -1110,9 +1155,12 @@ def main(argv):
             k += 1
         names.add(base.lower())
         dst = os.path.join(opts["out"], "Presets", base + ".xpl")
+        text = xpl.xpl(info["name"], info["vendor"], so_path, uid, info.get("version", 1000),
+                       state.encode() + b"\0", preset=base)   # the file's name: MPC may build a path from it
+        if plugin_line:
+            text = PLUGIN_RE.sub(lambda m: plugin_line, text, count=1)
         with open(dst, "w", encoding="utf-8") as fh:
-            fh.write(xpl.xpl(info["name"], info["vendor"], so_path, uid, info.get("version", 1000),
-                             state.encode() + b"\0", preset=base))   # the file's name: MPC may build a path from it
+            fh.write(text)
         n_ok += 1
         lines = ["%s -> Presets/%s.xpl%s" % (f, base, ("  (by %s)" % meta["presetAuthor"]) if meta.get("presetAuthor") else "")]
         lines += ["  %s %s" % n for n in ph.notes]

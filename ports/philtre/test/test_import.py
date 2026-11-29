@@ -348,6 +348,33 @@ def main():
           "an envelope at 40 % of CRS (213 % of Philtre's range) is spread over three slots")
     check(v4["a_semi"] == "2" and near(v4["a_fine"], 25, 0.01), "CRS 2.25 -> +2 semitones 25 cents")
 
+    # the plugin path: 3.10.1+ by default, 3.9.1 on request, or the line of a preset saved on the MPC (--reference)
+    xs = open(os.path.join(out, "Presets", "Init Test.xpl"), encoding="utf-8").read()
+    check('file="/sdcard/VST2 Plugins/bastienstefani - VST - Philtre/philtre.so"' in xs,
+          "by default the preset names Philtre in /sdcard/VST2 Plugins (MPC OS 3.10.1+)")
+    conv = os.path.join(HERE, "..", "tools", "serum2_import.py")
+    one = os.path.join(src, "init.SerumPreset")
+    o39 = os.path.join(tmp, "o39")
+    subprocess.run([sys.executable, conv, "-q", "-o", o39, "--mpc-os", "3.9.1", one], capture_output=True, text=True)
+    check('file="/sdcard/Synths/bastienstefani - VST - Philtre/philtre.so"' in
+          open(os.path.join(o39, "Presets", "Init Test.xpl"), encoding="utf-8").read(), "--mpc-os 3.9.1: /sdcard/Synths")
+    ref = os.path.join(tmp, "reference.xpl")
+    line = ('<PLUGIN name="Philtre" descriptiveName="Philtre" format="VST" category="Synth" manufacturer="bastienstefani"\n'
+            '          version="1.0" file="/media/az01-internal-sd/VST2 Plugins/bastienstefani - VST - Philtre/philtre-arm32.so"'
+            ' uid="50686c54" isInstrument="1" fileTime="12"\n          infoUpdateTime="34" numInputs="0" numOutputs="2" isShell="0"/>')
+    open(ref, "w").write('<?xml version="1.0" encoding="UTF-8"?>\n\n<pluginstate>\n  <version file="1" date="x"/>\n  %s\n'
+                         '  <preset>reference</preset>\n  <state>4.AAAA</state>\n</pluginstate>\n' % line)
+    oref = os.path.join(tmp, "oref")
+    subprocess.run([sys.executable, conv, "-q", "-o", oref, "--reference", ref, one], capture_output=True, text=True)
+    xr = open(os.path.join(oref, "Presets", "Init Test.xpl"), encoding="utf-8").read()
+    check(line in xr and xr.count("<PLUGIN") == 1
+          and state_of(os.path.join(oref, "Presets", "Init Test.xpl")) == state_of(os.path.join(o39, "Presets", "Init Test.xpl")),
+          "--reference: the MPC's own plugin line goes in as it is, the state stays the converter's")
+    txt = open(ref).read()
+    open(ref, "w").write(txt.replace("50686c54", "12345678"))
+    r = subprocess.run([sys.executable, conv, "-q", "-o", oref, "--reference", ref, one], capture_output=True, text=True)
+    check(r.returncode != 0 and "not a Philtre preset" in r.stderr + r.stdout, "--reference of another plugin's preset is refused")
+
     # unknown --source name refused
     r = subprocess.run([sys.executable, os.path.join(HERE, "..", "tools", "serum2_import.py"), "-o", out, "--source",
                         "25=Banana", src], capture_output=True, text=True)

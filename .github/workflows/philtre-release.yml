@@ -45,12 +45,12 @@ jobs:
       version: ${{ needs.meta.outputs.version }}
       # the tools are checked out from open-mpc/mpc-vst-plugins at this commit (its main merged into the branch; ports/philtre
       # changes no tool), while the port itself builds from this repo's own checkout
-      tools_ref: 35257c5cfab2d5b8a2ef3f75a98fe1cb00b669d5
+      tools_ref: 2f9e345b9702db78b5a2bc25a1250fe01d250d1a
       vst_dir: ports/philtre/vst
       build: ports/philtre/build.sh
       extra: ports/philtre/data/wavetables:wavetables
       user_data: wavetables
-      about: Eight-voice wavetable synth for 4-knob MPCs with two unison oscillators, warp modes, your own WAV wavetables, a multi-type filter, four envelopes, four LFOs, macros, a 16-slot mod matrix and an 8-slot effect rack. Not yet tested on a device.
+      about: Eight-voice wavetable synth for 4-knob MPCs with two unison oscillators, warp modes, your own WAV wavetables, a multi-type filter, four envelopes, four LFOs, macros, a 16-slot mod matrix and a 16-slot effect rack with a band Splitter. Not yet tested on a device.
       plugin_id: philtre
       license: GPL-3.0-or-later
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

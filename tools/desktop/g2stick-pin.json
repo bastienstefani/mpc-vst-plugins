@@ -1,5 +1,5 @@
 {
-  "version": "0.2.4",
-  "url": "https://github.com/sd88me/mpc-vst-plugins/releases/download/g2-stick-v0.2.4/Plugin-Manager-G2-Stick-0.2.4.zip",
-  "sha256": "6e1b69de21e76e292b26b459e1ffcc027edccbf618f306da91051d3a9ff6db3d"
+  "version": "2.0.0",
+  "url": "https://github.com/open-mpc/mpc-vst-plugins/releases/download/g2-stick-v2.0.0/Plugin-Manager-G2-Stick-2.0.0.zip",
+  "sha256": "89d7826e7d12b3879c1ab8aee9432add317283c8b354c9d5f26ed94495f8f28c"
 }

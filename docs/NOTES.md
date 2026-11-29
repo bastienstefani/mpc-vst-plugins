@@ -4,6 +4,37 @@ Origin: mpc-forums thread "Proof of Concept: Custom Standalone Plugins"
 (viewtopic.php?f=48&t=220981, Sep 2026). Verified on a Force (MPC OS, with MockbaMod) 2026-09-23; paths below are
 from the Force and may differ on MPC Live/One/X/Key (e.g. `Force Documents` vs `MPC Documents`).
 
+## 2026-11-17: addins are not loaded on Hakai, whose launcher sets LD_PRELOAD itself (user report; fixed offline only)
+- First reported in jacob-sabella/mpc-addin-usb-audio#4 (2026-10, MPC One, HAKAI 3.9.1, then 3.10; device, by the reporter)
+  and again in jacob-sabella/mpc-addin-remote#7 (HAKAI 3.10): the addin installs, `install.sh` warns that MPC came up
+  without it, and MPC never loads it. Hakai's `/usr/bin/az01-launch-MPC` sets its own `LD_PRELOAD` on four lines, one per
+  branch (`export LD_PRELOAD="/usr/lib/hakai_driver.so /usr/lib/customBufferSizeMPC.so $CURSOR_SO"`, lines 39/43/49/53 on
+  both versions), replacing the list from the `90-mpc-addins.conf` drop-in. Both reporters worked around it by hand: the
+  first with `sed -i 's|\$CURSOR_SO"|$CURSOR_SO <so>"|'` on the launcher (still loaded after a reboot), the second with a
+  copy of the launcher run through an `ExecStart=` drop-in. The addin READMEs pointed at this installer for a fix; no issue
+  was filed here.
+- The addin installer now also edits the launcher's own `LD_PRELOAD` assignments when it has any (docs/ADDINS.md, Hakai),
+  the way the button-remap patch already does (2026-10-05). It does not copy the launcher, so a Hakai update can't leave
+  MPC starting from a stale copy; instead the update drops the edit, and you install the addin again.
+- Tested offline only (`tools/test_addin.sh` case 19, in bash and BusyBox 1.36.1 with its applets): not yet run on a Hakai
+  device. The test launcher follows the line shape usb-audio#4 read on the device; on those lines the edit gives the same
+  result as that reporter's `sed`, which ran on HAKAI 3.9.1 and 3.10.
+
+## 2026-11-13: option values whose labels start with a digit ("1/16", "201") are read by name (offline only)
+The wrappers read an engine's option answer with a leading `atoi()`, so `"1/16"` became option 1: the host read back the wrong
+option and the control snapped back to its old value (mpc-vst-tape-echo SYNC/REVERB, MPC Live II, MPC OS 3.9.1.2, reported
+2026-10-31). Now an exact option name wins and only a fully numeric answer is an index, clamped to the list (`vst2_wrap.c` #859,
+`vst3_wrap.c` follow-up). An engine must answer an index as a bare integer: `"1.0"` or `"1 "` falls back to option 0. Offline:
+`tools/test_port.sh` PASSED on jn106 and OTT (and tape-echo, djfx2 per #859); no local `vst.json` has a number-only option label
+that differs from its index (167 checked). Not yet re-tested on a device.
+
+## 2026-11-13: an Akai SDK build converted by tools/sdk_release.py installs and runs on MPC OS 3.9.1 (device, Force)
+SimpleSynth from `vendor/mpc-plugin-builder-sdk` (built with the SDK's `tools/build.py`), converted with `tools/sdk_release.py`; the
+armv7 zip's own `install.sh -y` run on a Force (3.9.1). It replaced the hand install from 2026-11-03 (same uid, one MPC.settings entry,
+file= `/sdcard/Synths/MPC SDK Examples - VST - Simple Synth/VST/simple-synth-arm32.so`), kept the SDK layout (binary in `VST/`), and
+after MPC restarted the plugin was listed under MPC SDK Examples, loaded with its full SDK skin (OSC/FILTER/AMP/LFO pages) and its
+"Init Saw" preset, and took notes.
+
 ## Facts (verified)
 
 - **The host processes in place**: an effect's `processReplacing` gets the same buffers as input and output, so read each
@@ -48,6 +79,9 @@ from the Force and may differ on MPC Live/One/X/Key (e.g. `Force Documents` vs `
    MPC never asks canDo `sendVstEvents`/`sendVstMidiEvent` (only `receiveVstMidiEvent`, `bypass`);
    `audioMasterProcessEvents` is accepted silently and the events go nowhere. A plugin can't be picked as
    a MIDI input on another track, and the track's "MIDI send to" only forwards the notes coming *into* it.
+   *(Note 2026-11-15: the discard is confirmed by the SDK, docs/host-contract.md:50, and on a stock Live III running 3.10.1, see
+   2026-10-31 below. The SDK docs/host-contract.md:75 says the host asks canDo `sendVstMidiEvent` on 3.10.1+, which this 2026-09-23
+   probe did not see; its firmware is not recorded here. The outcome is the same either way. See SDK-PORTING.md, "Where we differ".)*
    Transport/tempo via `audioMasterGetTime` do work (flags 0x7fc4, tempo and ppqPos valid), and so does MIDI in.
    **Workaround, verified 2026-09-23 (`poc/midiport.c`):** the plugin opens its own ALSA sequencer client/port
    (`snd_seq_create_simple_port`, CAP_READ|SUBS_READ; link `-lasound`, which ships with MPC OS) and sends notes
@@ -491,6 +525,8 @@ once its last instance is gone and re-opens it on the next insert. A restart is 
 system fonts by name and installing a `.ttf` on the device won't give skins a new native font. Choice for
 live (value/name) text: those two families at any weight/size. Any other typeface has to be baked into PNGs
 (`vst.json` `"title_font"`).
+*(Note 2026-11-15: superseded in part. The SDK lists three families, Titillium Web, Roboto and Nexa, and says an unknown name renders as
+Titillium Web: SDK docs/ui-reference.md:131-139. The fallback finding above agrees. Nexa was never tested here, on 3.9.1 or the Force.)*
 
 ## VST3: not supported by MPC OS (checked on a Force, OS base 5.0.17, 2026-09-24, `tools/probe_device.sh`)
 MPC's JUCE host has only `juce::VSTPluginFormat` compiled in. The binary has no `VST3PluginFormat` /
@@ -571,6 +607,9 @@ uses knobs instead" but "no shipping `TUI.json`, in any panel of any instrument,
 `type` is Envelope/EnvelopeOverlay/XYPad/Plotter" — the reverse-engineering reference's terminal-component
 list for these four does not match what's actually on this device. ROADMAP's Envelope/XYPad/Plotter item
 resolved as **not available**, same conclusion as the native menu picker.
+*(Note 2026-11-15: superseded. What this entry shows is that no stock skin uses these types, not that MPC cannot draw them. The SDK
+documents Envelope, XYPad, Meter and Plotter (SDK docs/ui-reference.md:1216-1391, the last three marked "less tested" at :1318,1333,1360),
+and Envelope works on hardware in our SDK ports (SDK-PORTING.md sections 3 and 4, "Envelope"). XYPad, Meter and Plotter are untested here.)*
 
 ## KnobOverlay: works for VST2 params (verified on a Force 2026-09-25, Maze Voice)
 Every knob/slider/stepper this repo builds already fires `Show Overlay "knob overlay"` on Double Click and
@@ -1450,6 +1489,11 @@ A community developer's on-device installer ("Plugin Manager USB", MIT, its own 
 - **Our own stick (offline, 2026-10-13):** `tools/usb_stick/` (see `docs/USB_STICK.md`): a generator that scans the user's firmware for the salt (found once or twice, identical, in the stock Gen1 and Force images, raw or as an update image; no false hits over whole root filesystems), writes the same `autorun` layout, and a stick script that runs `mpc-store.sh` (plugin manager by default). The check formula was reproduced exactly against Eurikon's published stick. Ten offline tests with a made-up salt. Not run on a device yet.
 - **Our stick on a Force (device, 2026-10-13):** generated from the stock Force 3.9.1 `MPC`, FAT32 stick, MPC OS 3.9.1.2 with four `LD_PRELOAD` addins. Prompt appeared; Install ran `open.sh` as root via `az01-script-runner`, which started `mpc-usb-install.service` (RAM copy of the runtime); `mpc-store.sh` fetched `plugin-manager` 1.2.0 with `wget` (no TLS validation, hashes checked), stopped and started `acvs`, and added the plugin entry. Done in 5 s, MPC running afterwards, `plugin_manager.so` and its entry present, backup beside `MPC.settings`. Addins untouched. Plugin Manager then loaded on a track and worked (user-reported).
 
+## 2026-11-04: the Plugin Manager stick on Gen2 (owner-reported)
+The repo owner ran the one-prompt Plugin Manager stick on a Gen2 MPC on MPC OS 3.9.1 around the desktop installer's 1.0 and 1.1
+releases: accepted and installed (device, owner-reported; not repeated for the 0.9.0 stick, which is built the same way with both the
+armv7 and aarch64 Plugin Manager zips). This closes the "no Gen2 autorun stick run by us" gap below.
+
 ## 2026-10-20: autorun route confirmed on Gen2 (community-reported; not run by us)
 
 TheKikGen's MPC-LiveXplore wiki published a write-up of the autorun-stick mechanism (same mechanism as the 2026-10-13
@@ -1842,6 +1886,10 @@ Question: do plugins installed to some folders load on MPC OS 3.10 but show no s
 
 ## 2026-10-27: a plugin's skin is found only through a `SynthContentLocations` entry; tested on MPC 3.10.0.49 (device: Live III, Gen2)
 
+*(Note 2026-11-15: this holds for 3.10.0.49 and 3.9.1. On 3.10.1+ MPC also looks in the `VST2 Plugins` folder, by `<Manufacturer> - VST - <Name>`
+built from the binary's strings: SDK docs/plugin-folder-format.md:7-25, docs/ui-reference.md:68-81, and our 2026-10-31 entry below. The SDK says nothing
+about `SynthContentLocations` or about a stale `Synths` copy winning (2026-11-02 below).)*
+
 Write test on a Live III running the 3.10.0.49 app from a kit over a 3.9.1 rootfs. A copy of an installed plugin was registered in `pluginList-arm-64bit` with a new name and uid, in a `Synths` folder (`/nvme/Synths-test/Synths`, exfat, rw) that is not in `SynthContentLocations`. The plugin always loaded from its `file=` path (the log shows `Attempting to load VST: <that path>`); only the skin varied.
 - **A copy whose binary still reports the original name is a trap.** With the copy's own `Plugin Skins` hidden, a skin still drew: MPC found the original plugin's skin in a listed folder, apparently by the name the loaded binary reports (the log shows `Creating VST instance: lucky_dip`), not the registered name. The test only means something once the copy's binary reports its own name (same-length patch of the name string and the uid in the `.so` copy).
 - **Unlisted folder, own skin present, binary renamed: loads, no skin.**
@@ -2062,6 +2110,56 @@ Fixes (offline-tested; not yet on a device): the manager's keys get the same 250
   creates the plugin more than once and each instance refreshes; two instances parsing the file with `strtok` at the same moment corrupt
   each other. `show_result` now claims the file by renaming it (one instance reports it) and result/history parsing use `strtok_r`.
 
+## 2026-10-31: MPC OS 3.10.1 official VST2 support: the VST2 Plugins folder (Live III device; firmware strings offline)
+
+- **The folder (device, Live III, 3.10.1.6):** with Preferences, Enhancements, **VST2 Support** on, MPC lists plugin folders in
+  `<drive root>/VST2 Plugins/<Manufacturer> - VST - <Name>/` that hold a `plugin.json` (`name`, `manufacturer`, `uid`, `kind`,
+  `numInputs`, `numOutputs`, `file32` / `file64` relative to the folder, ...). Our portable plugin folder works unchanged with the `.so`
+  at its root: Acid-303 and Machinemodule were found by the Developer-mode VST2 manager's rescan, listed under **External VST Plugins**
+  after an MPC restart (a rescan alone does not update the browser), and played. Machinemodule found its own firmware files through
+  `mpc_plugin_dir()` (`MODULE_SUBDIR`) from the new location; JV-880 loaded its ROMs from it (journal `JV880 v2: Loading from
+  /nvme/VST2 Plugins/...`), Airwindows skins drew their shared `../../AW Skin/` images from a sibling folder in `VST2 Plugins`.
+- **Legacy registrations (device):** plugins registered in `MPC.settings` (`pluginList-arm-64bit`) are **not offered in the plugin
+  browser on 3.10.1, with VST2 Support on or off**; the list stays intact and the scan does not write to it. Saved projects still load
+  them by the stored path, and when that path is gone they **fall back to the `VST2 Plugins` copy** (same uid/name/vendor) and play.
+  So copying installed folders into `VST2 Plugins` is safe for projects (`tools/vst2_migrate.sh`: 41 plugins + `AW Skin` in 2 min).
+- **Settings (device):** the switches are `Enhancements.Enabled`, `Enhancements.VST2Support`, `Enhancements.DeveloperPanel` in
+  `MPC.settings`; switching VST2 Support off is saved lazily (a restart straight after the toggle kept it on; a later reboot kept it off).
+- **Developer mode (device):** starts sshd; root login with an empty password; survives a reboot.
+- **MIDI out (device):** plugin MIDI through our ALSA sequencer port still works (Maze Sequencer drove a synth on another track);
+  VST MIDI output is still not used by the host.
+- **glibc (offline, both 3.10.1 images):** 2.39 on Gen1 and Gen2.
+- **noexec drives (firmware strings, offline; not yet seen on a device):** MPC remounts a noexec drive with exec for `VST2 Plugins`.
+- **Gotcha (device, our error):** a hand edit that removed only the first line of a four-line `<PLUGIN>` element from
+  `KNOWNPLUGINS` made MPC crash at start (SEGV, restarts until systemd gave up). Edit the plugin list as whole elements, keep CRLF.
+- **Force:** no 3.10.1 image yet (board `ada2` is not in the Gen1 image's board list); the Force stays on the MPC.settings route.
+
+## 2026-11-02: MPC OS 3.10.1 draws the skin of an old Synths copy over the VST2 Plugins one (Live III, 3.10.1.6, device)
+
+- With a plugin in both `/nvme/VST2 Plugins/<folder>/` (the copy MPC runs: MPC.settings and plugin.json point there) and an older
+  copy of the same folder in `/nvme/Synths/<folder>/`, MPC drew the **old copy's `Plugin Skins`**: the Plugin Manager 1.0.0 showed
+  its 0.2.4 copy's thumbnails, every card with another plugin's picture. Renaming the old copy's `Plugin Skins` and restarting MPC
+  fixed it at once; the new skin was then drawn from `VST2 Plugins`.
+- So a plugin moved to VST2 Plugins and then updated would show its old skin. `tools/vst2_migrate.sh` now renames the old copy's
+  `Plugin Skins` to `Plugin Skins.vst2-moved` (nothing deleted) after a move, for plugins moved before, and after every install's
+  `--json` run. On the test unit that was 41 plugins. Saved projects that name the old path still load (and draw the new skin).
+- 2026-11-15 (offline only, scratch trees): `vst2_migrate.sh` wrote `file64`/`file32` as the binary's bare file name, so a plugin
+  that keeps its `.so` in a subfolder (the Akai SDK layout, `VST/x.so`) got a `plugin.json` pointing at nothing after a Plugin Manager
+  install (plugin-manager#12, reported on an MPC One G2 and a Key 37 G2), and the move from a Synths folder skipped it ("binary not
+  in the folder"). It now writes the path inside the plugin folder (`relfile`); a `.so` at the top of the folder gives the same
+  `plugin.json` as before.
+
+## 2026-11-01: a plugin can serve a web page on the local network (Live III, MPC OS 3.10.1.6, device)
+
+- MPC runs as root (`/usr/bin/MPC`, thread "MPC 3 Main") and the kernel has no iptables/nftables support: nothing filters incoming
+  connections. MPC itself already listens on 7447 and 41401, Akai's DeviceControlService on 51000; all reachable from the LAN.
+- The Plugin Manager's server thread (port 8790) answered from inside MPC while the manager was on a track, **with Developer mode
+  off as well** (no SSH needed). Install + APPLY from a phone browser worked; the page drops while MPC restarts and returns when MPC
+  reopens a project with the manager on a track.
+- MPC creates the plugin more than once: only one instance can bind the port, so the others retry and take over when it closes.
+- A browser page cannot fetch GitHub release zips itself (the `github.com` 302 has no `Access-Control-Allow-Origin`); the catalog
+  JSON on github.io can be read (`*`). A page served by the manager doesn't need the zips: the MPC downloads them.
+
 ## 2026-10-30: desktop VST3 build of a port (offline only; no device involved)
 
 - **What:** `tools/build_vst3.sh` builds a generic-wrapper port as a Linux VST3 (`wrapper/vst3_wrap.c`); docs/DESKTOP_VST3.md. MPC OS
@@ -2111,11 +2209,1001 @@ Fixes (offline-tested; not yet on a device): the manager's keys get the same 250
   (`build/gen/vst.json`, with `alloc_dealloc_mismatch=0` for guitarix's generated chorus code) under ASan/UBSan, editor
   window included. Steinberg's `validator` was not rerun (not built on this machine).
 
+## 2026-11-04: MPC Sample (AC50) on the device: plugins load from a project, screen drawing, input (device)
+
+First hands-on day with an MPC Sample (MPC Sample app 1.3.0.12, az07 base 5.0.14 scarthgap, kernel 6.12.60-rt, 4x Cortex-A55,
+aarch64). Corrects the 2026-11-03 entry below where they differ.
+- **Settings:** `/data/Settings/Akai/MPC Sample/MPC Sample.settings` (one folder deeper than assumed). `/data/Settings/MPC Sample/`
+  holds only `MPC Sample.running`, so the `/data/Settings/*/*.settings` glob misses it. No `recentProject*` keys are written.
+- **Version:** the app reports "MPC Sample 1.3.0" (its own version line, not MPC OS 3.x); `/tmp/com.akai.mpcsample.version`
+  holds `1.3.0.12` (`com.akaipro.mpc.version` does not exist).
+- **No place to install by default:** `/` is read-only (`/synths` empty), the only drive is the SD card at `/media/MPCSD`
+  (exfat, `noexec`). A bind mount of `/media/MPCSD/Synths` remounted `exec` made it loadable (lost at reboot). `/data` is exec
+  but not a plugin location. The installer's noexec check (df of the folder) still warned on the bind-mounted folder.
+- **Registration:** an entry under `pluginList-arm-64bit` (installer run with `MPC_INSTALL_TEST=1 MPC_SETTINGS=...`, MPC stopped)
+  was kept, and MPC added `/media/MPCSD/Synths` to `SynthContentLocations` itself on the next start. `cp -a` onto exfat prints
+  ownership errors (harmless).
+- **The Sample's UI cannot pick a third-party plugin.** Its only effect picker (SHIFT + KNOB FX) is a fixed list of 25 built-in
+  effects; the `AC50*` UI classes have no plugin browser. The VST2 host is in the binary (shared MPC code).
+- **A plugin loads from the project file.** The open project is a working copy, `/data/TempProjects/Temp-Project.xpj` (gzip,
+  header `ACVS / 1.3.0.12 / SerialisableProjectData / json / Linux`, saved as you go; the first line of
+  `original_project_data.txt` beside it is the project's name, the second where it was saved). Adding an insert to
+  `data.mixer.outputs[0].mixable.inserts.effects` (or `data.mixer.input...`) with `pluginFormatName: "VST"`,
+  `fileOrIdentifier: <.so path>`, `uid: <VST2 uniqueID as int>`, `state: ""`, then restarting MPC with that file in place, loaded
+  it ("Attempting to load VST", "Creating VST instance", "Initialising VST"). Done for Tuner 1.0.0, Stompbox 1.0.0 and a local
+  aarch64 build of NAM 1.0.10 (`-mcpu=cortex-a55`, models with lite A2 submodels at Quality Lite, and nano). Audio thread:
+  about 25% of one core with Stompbox's default chain or NAM (Clean Tone, Lite), stopped transport. NAM on the input chain with
+  `AC50AudioRecordingProperties.InputEffectsEnabled=1` and Monitor on: guitar heard through it (user, by ear).
+- **Commander** (addin branch with "MPC Sample" process name, settings fallback, Sample version file and working-copy project)
+  showed and drove these plugins live from the desktop app.
+- **Screen:** 320x240 ST7796S SPI panel (`st7796s` DRM driver), one plane, XR24, rotation 0. MPC double-buffers: its DRM
+  ioctls over its first 30 s (logged by mpc-addin-sample-draw-handler 0.1.0) were `CREATE_DUMB` x3, `ADDFB` x2, `PAGE_FLIP`
+  x13 and no `DIRTYFB`; it flips only when its UI changes (an idle screen made no flip in 16 s). A separate process writing
+  into the buffer on screen got only slivers onto the glass. `DRM_IOCTL_MODE_DIRTYFB` is refused (EACCES) on a non-master fd;
+  on MPC's own master fd (borrowed with `pidfd_getfd` for the test; code inside MPC can use it directly) it is accepted and
+  the drawn box shows on the panel at once (seen by the user).
+- **mpc-addin-sample-draw-handler 0.1.0 (device):** wraps `ioctl` in MPC; on each of MPC's page flips it saves MPC's new frame
+  and paints the owning client's layer over it, and a client's present() copies its rectangle and calls `DIRTYFB` on MPC's
+  fd. Its test pattern (`/test?on=1` on port 6740) held the screen while MPC changed page underneath (two flips), and
+  `/test?on=0` brought back MPC's screen showing the page it changed to.
+- **Input:** MPC reads the buttons and the dial from `/dev/snd/midiC0D0` (rawmidi). Subscribing to the control surface's
+  sequencer port (client 16) from another process fails with EAGAIN while MPC holds it, so a plugin cannot listen alongside MPC.
+- **Addins** load through a drop-in in `/run/systemd/system/ac50.service.d/` (tmpfs): gone at reboot.
+- **Page button (draw handler 0.2.0):** it wraps `read`/`poll`/`ppoll` on MPC's `/dev/snd/midiC0D0` fd. A short press still
+  reached MPC; a long hold (800 ms) cycled the screen (MPC -> test pattern -> MPC), and MPC never saw it. First tried on note 0,
+  which is KNOB FX (it has its own hold action), not PAD FX: see the control map below.
+- **MPC reads the surface port in ALSA's timestamped framing** (draw handler 0.3.0, logged raw): 32-byte frames, byte 1 the
+  MIDI length (1-16), the timestamp at 4-15, the MIDI at offset 16. Read as a plain byte stream the timestamps looked like
+  stray notes (the "note 207 ch 12" lines of 0.2.0) and made a short press of the page button fail; 0.3.0 cuts taken controls
+  out of whole frames and holds back the page button's press frame until release.
+- **Control map (channel 1, by finger, 2026-11-04):** PAD FX note 1 (now the page button: short tap = MPC's, long hold =
+  next page), KNOB FX note 0, the three keys above the screen notes 12/13/14, the data dial CC 100 relative (1 = +1,
+  127 = -1) and pressed in note 111, K1-K3 CC 16/17/18 absolute (0-127). Pads are channel 10 notes. Releases are note offs.
+- **Draw handler input (0.3.0 API 2, 0.4.0 API 3):** the client with the screen can take the three keys, the dial (turn and,
+  0.4, press) and K1-K3; MPC then never sees them. A client is told where the knobs are when it gets the screen (for
+  pickup). 0.4.0 adds `show(name)`: one page hands the screen to another, and a long hold there comes back. NAM's page
+  (models on the dial and keys, three knob banks with pickup) and the RACK addin use them; seen on the panel.
+- **The project's mixer copies are what MPC loads:** inserts live in `data.mixer` (input, outputs, submixes) and in each
+  track's `program.mixable`; the input/output/submix programs of type 8/9 elsewhere in the file mirror the mixer copy and
+  are ignored. An insert is `{index (slot 0-3), plugin {..}, enable}`. MPC rewrites the working copy at start and on
+  changes, not on stop, so an edit made with MPC stopped survives into the next start.
+- **No project-load command from outside:** the Sample's web server (port 80, `/api/v1/subtree`, `object-meta`,
+  `object-properties`, `object-method`) answers with an empty tree and "DataModel: Client not found" for objects, so
+  adding or removing a plugin means editing the working copy and restarting `ac50.service`.
+- **mpc-addin-sample-rack 0.1.0 (device):** the RACK page lists every channel's inserts from the working copy and the effect
+  plugins MPC knows (`pluginList-arm-64bit`), queues add / remove / on-off, and APPLY runs a helper outside MPC's cgroup
+  (`systemd-run`, as `ac50.service` is `KillMode=control-group`) that stops MPC, edits the file (keeping `.rack-backup`) and
+  starts it. Used by the user: removed NAM from the input, then added Stompbox there; both came back after the restart.
+- **No Wi-Fi or Bluetooth hardware (checked 2026-11-04):** the network interfaces are `lo` and `usb0` (the USB gadget link SSH
+  runs over). The device tree (`inmusic,ac50`, `inmusic,az07`, `rockchip,rk3566`) has no Wi-Fi or Bluetooth node, and its two
+  MMC hosts are the eMMC and the SD card, with no SDIO device. The shared az07 image still ships the Broadcom 43456 firmware,
+  `brcmfmac`, `btbcm`, `wpa_supplicant` and connman. It has no USB Wi-Fi drivers either (`rtl8150`, USB Ethernet, only).
+- **Hardware, read from the device (2026-11-04):** Rockchip RK3566, 4x A55 at 1.8 GHz (governor `performance`), 2 GB RAM,
+  7.6 GB eMMC (`/content` 3.9 GB with the factory Demos and Kits, `/data` 1.7 GB, `/factory`), mains power only (no battery;
+  `generic-adc-mains-supply` on the SAR ADC). Audio: one AK4558 stereo codec on I2S (card 2, S32 2 ch 44.1 kHz, period 128),
+  jack detection for headphones and line out as input events; the factory test list also has a built-in mic and speakers,
+  a sync out, MIDI loopback (a serial "External MIDI" port, card 1) and an RTC (AT8563S, keeps time). The panel and its
+  buttons, pads and pots are a separate controller on a UART (card 0, "Control Surface"). USB-C is a gadget with UAC2
+  audio, MIDI and NCM networking (the SSH link) at once. Also: RGA (`/dev/video0`), a hardware RNG, the RK817 PMIC's
+  power key as `event0`. No NPU device node.
+- **Page button = the manager (draw handler 0.5.0, user's call):** a long hold of PAD FX opens RACK and closes it again
+  instead of cycling through every page; a plugin page opened from RACK (dial press) goes back to RACK on a hold. Conf
+  `page_home` (default RACK; `-` = the old cycle, also used when RACK isn't open). Offline tests; deployed.
+- **NAM's own page** (`wrapper/sample_draw.h`, NAM built in arm64v8/gcc:12-bookworm for glibc 2.36; a host cross g++ linked
+  glibc 2.43 libmvec symbols): NAM opened a client named "NAM" on load; granted the screen, it drew model, live in/out
+  meters and knob values on the panel (17 presents in about 1.5 s, none failed), and release gave MPC's screen back.
+- **vst.json `"sample_page"` (offline only so far):** the wrapper's own page for a port (`wrapper/sample_page.h`), configured
+  per port: Tuner (needle drawn by the engine), Keyscope (key, chord and readouts as lines), Stompbox (presets on the dial).
+  Seen in a stand-in host with the addin preloaded and a file as the screen; not yet on the panel.
+
+## 2026-11-03: MPC Sample (AC50) support (offline)
+
+The MPC Sample is an aarch64 device on the same az0x platform as Gen2. Its JUCE host has VST2 support
+(see 2026-11-04 above: plugins load from a project, not from the Sample's own UI). Differences from Gen1/Gen2 relevant to the installer:
+
+- **Service:** `ac50.service` (not `acvs`). **Binary:** `MPC Sample` (note the space in the process name).
+- **Settings:** wrong here; it is `/data/Settings/Akai/MPC Sample/MPC Sample.settings` (2026-11-04, device).
+- **Plugin list key:** `pluginList-arm-64bit` (same as Gen2).
+- **Build:** aarch64, same as Gen2. An existing Gen2 aarch64 build should load.
+
+The installer scripts and desktop app now handle the Sample: `mpc_service()` tries `ac50` first, settings
+globs include `*/*.settings`, and `pidof` checks both `MPC` and `"MPC Sample"`. Not yet tested on hardware.
+
 ## 2026-10-31: desktop VST3 for Windows (prepared)
 
 Offline only: `VST3_TARGET=windows` in `tools/build_vst3.sh` and `tools/test_vst3.sh` cross-builds the wrapper with mingw-w64
 and runs the host test under Wine 11 (passes for `poc/uiprobe`). Not tried on real Windows or in a DAW; no editor on Windows;
 the Maschine engine does not compile (`dlfcn.h`). Details: docs/DESKTOP_VST3.md, "Windows".
+
+## 2026-11-02: Gen1 internal drive on MPC OS 3.10.1 (offline, firmware only)
+The Gen1 3.10.1 image (`sme0`) bind-mounts `/sdcard` on `/media/az01-internal-sd` (the user's internal drive) and `/data` on
+`/media/az01-internal` (settings). So `VST2 Plugins` on a Gen1 internal drive is `/sdcard/VST2 Plugins/`; Gen2 is `/nvme/VST2 Plugins/`.
+Not yet seen on a Gen1 device running 3.10.1. The image's board list has no Force (`ada2`).
+
+### 2026-11-03: Open: does Controller Mode show the internal drive on 3.10.1?
+- The Live III and Force manuals say Controller Mode (Computer Mode on the Force) gives the computer the SD card, USB and added SATA drives, not the internal drive; the Install page and the installer follow that. The owner will test on a Live III; if the internal drive shows and `VST2 Plugins` written there loads, make the card optional in both places.
+
+### 2026-11-03: a VST2 Plugins stick is picked up without a restart (device, owner's test)
+- On a Live III (MPC OS 3.10.1), a USB stick with `VST2 Plugins/OpenMPC - VST - Plugin Manager G2/` (written by the Install page's
+  Write to USB) showed up in the plugin browser as soon as it was plugged in, with no restart, and the Plugin Manager loaded from it.
+  The Install page guide and the installer now say "plug it in, no restart needed" for a stick or card. A folder moved into the
+  internal drive's `/nvme/VST2 Plugins` (one `mv`, MPC running) did NOT appear without a restart (same day): MPC watches drives being
+  plugged in, not the internal folder, so the Wi-Fi way keeps its restart step. After a restart it was listed and loaded.
+- Unplugging the stick removes the plugin from the plugin browser at once, again with no restart (same test). Plugging it back in shows it again straight away. Pulling the stick while a track uses the plugin stops it and its screen goes black; plugging it back in brings the track back (the guide and
+  installer now warn about this). Not yet known: whether a saved project finds it again after re-plugging.
+
+### 2026-11-03: the 3.9.1 Plugin Manager stick 1.0.0, written by the Install page (device, owner's test)
+- Force on MPC OS 3.9.1: our own G2 stick (tools/usb_g2/build_stick.py, Plugin Manager 1.0.0), written from the Install page's
+  Write to USB, installed and registered the Plugin Manager after one Open prompt; MPC restarted with it listed, and it loaded and worked.
+  The stick's autorun.check is the same built from the Gen1, Gen2 and Force 3.9.1 update images. (The page first used the Eurikon USB
+  manager stick by mistake: its Open only arms a SHIFT + MENU shortcut and installs nothing by itself.)
+
+### 2026-11-03: MPC OS 2.x is not supported by the Plugin Manager path (decision; stick check device-tested on a Force)
+- Decision (owner): the Plugin Manager, its USB stick and the installer's guided path are for MPC OS 3.x. On 2.x, plugins whose card
+  says "MPC OS: 2.x and 3.x" are installed by hand (Install page, "MPC OS 2.x"). The guide and the installer now ask 3.10.1+ / 3.0 to 3.9.1 / 2.x.
+- The 3.9.1 stick (`tools/usb_g2/run.sh`) refuses a 2.x MPC before changing anything: it runs glibc's own library (`/lib/libc.so.6`
+  prints "... version 2.39."), and below 2.39 reads as 2.x (2.x ships 2.32), the Plugin Manager's own rule. Checked on a Force (3.9.1:
+  reads 3.x; with the version forced to 2.32: refuses with the message). Not run on a real 2.x unit.
+
+### 2026-11-03: Controller Mode and internal drives (Akai support articles; device test pending)
+- Akai's support articles "MPC Live III | Internal Drives" and "Understanding the MPC's internal drive": only the **MPC Live III and
+  MPC XL** mount their internal drives on a computer in Controller Mode, as **MPC Content** (39.9 GB: Demos, Expansions, Synths) and
+  **MPC User** (79.2 GB: Features, MPC Documents, Splice; "Internal" on the MPC). Gen1 internal drives do not mount; the One G2 and Key G2
+  are not listed. Don't format either drive.
+- On our Live III, `/nvme` is `nvme0n1p2`, exFAT, 79.2 GB: the **MPC User** drive, with `VST2 Plugins` at its root. So on a Live III / XL
+  the USB-cable way copies into `VST2 Plugins` on MPC User (no card); everyone else needs a card or drive in the MPC. Guide, installer and
+  Install page now say so per model. Owner's test (Live III, MPC OS 3.10.1, Windows): the drives appear once Akai's USB driver is installed (none before). The steps now say so.
+
+### 2026-11-03: Plugin Manager: drive names with spaces, and one storage listed twice (user report on 0.2.5; fixed offline in 1.0.0)
+- A user's MPC One (Gen1, Hakai 3.9.1.2) with a 1 TB exFAT USB drive saw only the internal entries; the Manager said "/media is tmpfs".
+  Cause: `/proc/mounts` writes a space in a mount point as `\040` (also `\011`, `\012`, `\134`), and the Manager compared the raw text, so
+  `/media/<label with a space>` never matched its own path (the parent `/media`, tmpfs, did). The same raw text kept such drives out of
+  the MPC OS 3.10.1 VST2 Plugins drive menu (`safe()` refuses a backslash). Now decoded in all three readers (`mount_unescape`).
+- Two listed paths to one storage (a Force's `/sdcard/Synths` and `/media/az01-internal-sd/Synths`) showed as two Internal targets: now
+  compared by device and inode (`same_folder`). device.txt lists the `usable:` targets.
+- Tests: tests/devices/label-space, same-storage, gen2-310-label-space (the first two fail on the old code). The reporter also had a
+  patch with ARMv7 tests.
+
+## 2026-10-26: published addins that replace the same functions (offline, read from the release zips)
+Read from the zips the catalog serves (catalog.json of 2026-10-27T02:32Z, sha256 checked; armv7, and aarch64 where there is one), with
+`catalog_check.py` on this branch. What each addin's library defines, and whether it looks up the next definition (`chains`):
+- usb-audio 1.1.0: `snd_pcm_open`, `_close`, `_hw_params`, `_writei`, `_writen`, `_readi`, `_readn`, `usbg_enable_gadget`; chains (imports
+  `dlsym`; its source uses `dlsym(RTLD_NEXT)`, `src/addin.c`).
+- skipback 0.6.0: `snd_pcm_open`, `_close`, `_hw_params`, `_writei`, `_writen`, `snd_rawmidi_open`, `_close`, `_read`, `_write`; chains
+  (imports `dlvsym` and `dlsym`, the 2026-10-13 fix).
+- force-link-audio 1.1.0: `snd_pcm_hw_params`, `_writei`, `_writen`; chains (imports `dlsym`, no `libasound` in the binary; source not read).
+- commander 1.1.0 (both builds): `dlsym` and its start function. remote 1.0.3: its start function only (the `snd_rawmidi_*` and `poll` it
+  defined on 2026-10-12 are gone). filebrowser 1.0.0 (both builds): its start function only. Commander and remote open `libasound.so.2`
+  themselves, so the check says they don't chain, but they share no name with another addin.
+So the three audio addins replace the same `snd_pcm_*` calls and all three hand them on: not a known conflict, and the catalog lists no pair
+(docs/CATALOG.md). None of the three has been run together with another of them on a device as far as these notes record. The one
+multi-addin device test is 2026-10-23 on a Live III: remote 1.0.1, skipback 0.6.1 and commander together. filebrowser and usb-audio
+were not part of it.
+
+## 2026-10-26: plugins that need another catalog plugin (offline, read from catalog summaries, READMEs and source)
+Read every catalog entry's summary and README for "needs", "companion", "with X in the project" and the like; five need their host plugin, and
+are declared in their registry entries (`depends`, docs/CATALOG_SPEC.md "Dependencies"):
+- incipience-out: `incipience>=1.0.0`; percolator-out: `percolator>=2.0.0` (its summary says 2.0.0 or later).
+- machinemodule-tap-gen2: `machinemodule-gen2=same` (its README asks for the same version).
+- tr-mpc-tap-fx: `tr-mpc`, any version: `trkit_tap.h`, the shared tap layout, is byte for byte the same in every TR-MPC tag, so a same-version
+  rule would only force needless downgrades (TR-MPC is at 1.0.2, the tap at an older number).
+- daemon-listen: `daemon`.
+Not a dependency: Monomodule FX processes any audio and only mentions Monomodule as a pairing. Simulated against the live catalog
+(2026-10-27T02:32Z): nothing is hidden and every dependency has a build for each generation its dependent ships.
+- **`mpc-store.sh` on a Key 37 (Gen1, MPC OS 3.9.1.2), 2026-10-31, device:** this branch's script and a catalog built by this branch's
+  `catalog_build.py` and `catalog_site.py` from the four Gen1 dependent pairs (machinemodule-tap-gen2 is Gen2 only), served to the device. Dry runs: installing each of incipience-out,
+  percolator-out, daemon-listen and tr-mpc-tap-fx alone adds its host plugin to the batch; `install percolator@1.2.0 percolator-out` is
+  refused (needs >=2.0.0), nothing changed. For real: `install incipience-out` installed it and incipience 1.1.1 with one MPC stop and
+  start (journal), both registered; `remove incipience` was refused while incipience-out was installed; `remove incipience
+  incipience-out` removed both with one restart and left `MPC.settings` identical to its copy from before the test. Not tried on a
+  device then: the desktop app's dependency handling (done below), and anything on Gen2.
+- **The code-review fixes, same Key 37, 2026-10-31, device (dry runs into a scratch Synths folder: MPC not restarted, nothing installed):**
+  the catalog rebuilt by this branch with the Machinemodule pair added. `install machinemodule-tap-gen2 incipience-out` skips the Gen2-only tap
+  (its dependency has no Gen1 pick) and plans incipience-out plus incipience, exit 0 (before the fix the dependency check refused the whole
+  batch). With percolator 1.2.0 recorded, `install percolator-out` is refused ("would update percolator to 2.1.0, a major change"), and with
+  `--major` plans percolator 2.1.0 "(replaces 1.2.0)". With Incipience OUT's folder there but no recorded version, `remove incipience` is
+  refused (it now counts as installed), and removing both is planned.
+- **The desktop app's dependency handling, same Key 37, 2026-10-31, device:** this branch's app (driven through its HTTP API, not the page)
+  with the same test catalog. Plans: Percolator OUT adds Percolator 2.1.0, Incipience OUT adds Incipience 1.1.1, Daemon Listen plus TR-MPC
+  Tap FX adds both hosts, Percolator plus Percolator OUT adds nothing; Machinemodule Tap (Gen2) is refused (its dependency has no Gen1
+  build) and installing it anyway without force gets 409, nothing changed. For real: installing Incipience OUT installed and registered it
+  and Incipience with one MPC stop and start (journal); removing Incipience alone got 409 while OUT was installed; removing both took one
+  restart and left `MPC.settings` byte-identical to its copy from before the test. Not tried on a device: anything on Gen2.
+
+## 2026-11-05: MPC Sample: a reboot loses the `exec` bind mount, and every plugin then fails silently (device)
+
+- **Symptom:** the Commander addin (and any dlsym-hook addin) saw 0 plugin instances although the open project held Stompbox, NAM
+  and Gain PoC. MPC logged "Attempting to load VST: ..." for each and nothing after it (no "Creating VST instance"), the `.so`
+  was not mapped, and no `VSTPluginMain` lookup ever reached the hook (a debug build logging every lookup stayed silent).
+- **Cause:** `/media/MPCSD` is `exfat ... noexec`. After a reboot the bind mount from 2026-11-04 is gone, so MPC cannot map the
+  plugin: `/usr/lib/ld-linux-aarch64.so.1 --list <plugin>.so` prints "failed to map segment from shared object". Checked on the
+  device: the Sample had rebooted ~3 min before the test; `/run` (the addin installer's LD_PRELOAD drop-in) was empty too.
+- **Fix that worked:** `mount --bind /media/MPCSD/Synths /media/MPCSD/Synths && mount -o remount,bind,exec /media/MPCSD/Synths`,
+  then restart MPC: NAM loaded ("Creating VST instance", "Initialising VST") and Commander listed it with its skin. Both the bind
+  mount and the drop-in are lost again at the next reboot.
+- **Debugging tip:** when a plugin "attempts to load" but never appears, run the loader on the file (`ld-linux-aarch64.so.1 --list`)
+  before suspecting a hook; it names a `noexec` mount at once.
+
+## 2026-11-05: MPC Sample: the installer finds its settings file; the Sample page's threads (device and offline)
+
+- **Settings lookup (device):** the install, sync, uninstall and store scripts and the desktop app looked for
+  `/data/Settings/*/*.settings`, one folder short of the Sample's `/data/Settings/Akai/MPC Sample/MPC Sample.settings`, so
+  they stopped with "MPC.settings not found" there. That pattern could also pick another `*.settings` file before
+  `MPC.settings` on other devices (`ls` sorts all its matches). The lookup now names the Sample's file
+  (`/data/Settings/*/MPC?Sample/MPC?Sample.settings`). Checked on the Sample (finds that file) and on a Gen1 Key 37 (still
+  `/data/Settings/MPC/MPC.settings`); `sync.sh --dry-run` ran on both with nothing to do. A real install of a Tuner
+  aarch64 zip on the Sample (`install.sh -y -t /media/MPCSD/Synths`, run from `systemd-run` because SSH there lives inside
+  `ac50`) stopped and started MPC, backed up the settings and re-registered Tuner (the same entry, moved to the end of
+  `pluginList-arm-64bit`).
+- **`install.sh` noexec warning:** it warned that `/media/MPCSD/Synths` was `noexec` although the exec bind mount was in
+  place: BusyBox `df` names `/media/MPCSD`, the drive under it. The check now takes the longest mount point the folder is
+  in from `/proc/mounts`. On the device: the Sample's Synths folder reads exec, `/media/MPCSD` noexec; on the Key 37,
+  `/media/acvs-content/Synths` exec and its exfat card noexec.
+- **`stick_extras.sh`** restarts MPC's own service (`acvs`, `ac50` or `inmusic-mpc`) and waits for `MPC` or `MPC Sample`.
+- **Sample page (offline):** the page set params and loaded presets from the draw handler's threads, alongside MPC's
+  threads (the held parameter 0, the CC "absolute" flag, Q-Link counters). It now posts its changes and the wrapper applies
+  them at the start of the next audio block (a preset after the held parameter 0, as effSetProgram does). The page opens at
+  the first effMainsChanged, so a scan or probe instance opens none; it draws from a copy of its state taken under its lock;
+  a programs dial stops at the last program; a bank key keeps its arrow. The held parameter 0 is now read and written
+  atomically, and the CC flag is per thread (both were races before the page, between the host's thread and the audio
+  thread). `tools/test_sample_page.sh` (TSan, a stand-in draw handler) passes for Tuner, Keyscope and Stompbox, and reports
+  races and a page at creation on the previous wrapper.
+- **Sample page (device, the same day):** Stompbox, Tuner and Keyscope built with this wrapper, with the draw handler 0.6.0
+  (`/snap` reads the screen back) and the rack addin 0.2.0. The handler listed one page per plugin, so the lazy open holds in
+  MPC. On Stompbox the dial showed the pending preset and loaded it once still; it stopped at the last of 41 programs; a bank
+  key moved the page on with its arrow kept; K2 ignored the knob until it reached the value, then followed it. The test
+  programs (`host_test`, and `sample_page_test` with its stand-in handler) also ran natively on the Sample (aarch64) and on a
+  Gen1 Key 37 (armv7) against the built plugins: all passed.
+- **Rack from a browser (device):** with mpc-addin-commander's browser UI and the rack addin's exports, adding Stompbox and
+  Tuner on the input and Keyscope on the main out, then turning Tuner off and removing Keyscope, each applied in one MPC
+  restart (the project's working copy edited, its previous copy kept), and MPC created exactly the plugins left on.
+- **Key 37 regression (device, Gen1 armv7):** Commander, Tuner, Keyscope and Stompbox armv7 builds with this wrapper installed
+  in one pass (settings entries only rewritten); Commander served its UI with no Rack button (`/rack`: unavailable).
+- **Key 37, not new, and fixed (device):** at each MPC restart a second process ran the other preloaded addins' start-up
+  and for a moment bound their ports (Commander 6730, Lua 6740, Hermes 6750) and made a second "MPC Commander" MIDI client;
+  whichever lost the race lost its port (Lua binds once, so it could stay without one). It was FileBrowser's grandchild,
+  between its fork and its exec: the fork runs in FileBrowser's constructor, before the other preloads' constructors (the last
+  preload is initialised first), and the device's MIDI injector preload overrides `open()` and `close()`, which the
+  grandchild called. With only raw `syscall()`s between fork and exec (mpc-addin-filebrowser), two restarts showed the
+  addins' start-up only in MPC, one MIDI client, every port held by MPC. Rule for any addin that spawns: fork as late as
+  possible, and between fork and exec call nothing a preload may override. Not reproduced on a desktop glibc.
+
+## 2026-11-05: the catalog knows the MPC Sample: device-limited entries, a Verified Sample badge, dependencies (offline)
+
+- **Why:** the Sample takes Gen2 (aarch64) zips, so the catalog treated it as Gen2: the draw handler and rack addins would have been
+  offered to a Live III, where they load and do nothing, and a `tested.json` entry naming the Sample counted as a Gen1 test.
+- **What changed:** registry `devices` (`["mpc-sample"]`), carried to `catalog.json` and a 24th `catalog.tsv` column; `mpc-store.sh` and the
+  desktop app offer such an entry only on that device (told by its settings file); the site shows "MPC Sample only" and a "Verified Sample"
+  badge and filter; a Sample test counts as `sample` in `verified_on`. Details: CATALOG.md "Device-limited entries".
+- **With the dependency system (from #675):** a dependency on a device-limited entry is allowed only from an entry limited to the same
+  devices (`--check-registry`, and the builder hides a version that breaks it, whether the dependency is in the registry or the zip). The
+  rack depends on the draw handler (`sample-draw-handler>=0.3.0`). Plugins with a Sample page don't depend on the draw handler: the page
+  is optional. The draw handler replaces `close`, `ioctl`, `poll`, `ppoll` and `read`; the build's hook-overlap check (`shares_hooks`)
+  covers it like any addin once it has a release.
+- **Registry entries** `sample-draw-handler` and `sample-rack` are added; they list nothing until their repos publish a release (each needs
+  a release workflow calling `addin-release.yml`, which can only run once this branch is in open-mpc).
+- **Checked offline:** `test_catalog.py` (all pass, with new tests for devices, the Sample badge, the bar, the store and the dependency rule),
+  the desktop Go tests (a new `ForDevice` test), the site browser test (a Sample-only, Sample-verified fixture), `--check-registry` clean.
+- **Test pitfall:** stand-in processes named `MPC Sample` left running from a page test make every store test that stops MPC fail with
+  "MPC did not stop" (the store waits for `MPC` or `MPC Sample` to exit). Kill them before running the suite.
+
+## 2026-11-06: MPC Sample: 16 Levels, Scale Mode, sample root notes, display refresh cost (device)
+
+MPC Sample app 1.3.0.12, with mpc-addin-sample-scalemode 0.3.0 (`jacob-sabella/mpc-addin-sample-scalemode`, was Enable Scale
+Mode) and mpc-addin-sample-draw-handler 1.0.1. Checked remotely: presses injected into MPC's control-surface stream, the screen
+through the draw handler's `/snap` and a webcam, audio from the Sample's USB audio interface on a computer.
+
+- **Buttons:** the 16 Levels button and Shift arrive as notes 40 and 49 (ch 1). Shift+16 Levels cycles the 16 Levels Type
+  (on screen: Tune, Velocity, Filter; the int at `*(this+0x50)+0x34` steps 0 -> 2 -> 1); which value is which name isn't mapped.
+  The button's handler (base+0x1542260) tail-calls the Type cycle (base+0x1542030) when Shift is down. 16 Levels on/off is
+  bit 0 of the byte at `*(this+0x50)+0x2a3`.
+- **Button lights:** MPC lights buttons with CC on ch 1 to the surface (`b0 <button> <state>`): 16 Levels 40 (2 on, 1 off),
+  Play 82, Stop 81, Overdub 80 (records into the sequence), Rec 73. Rec is **audio** recording ("Tap pad to record") and
+  turns 16 Levels off; it is not sequence record.
+- **16 Levels slots and the note map:** with 16 Levels on, the note-mapping function (base+0x21472f0) is called from
+  base+0x211a5b8 with the 16 Levels object and the slot (0-15). That object's int at `+0x104` is the source pad's index.
+  Pads without a sample never reach it. The note setter's offsets are semitones from the sample's own pitch with a -24
+  base; an octave offset of +2 puts slot 0 on the root.
+- **Sample root note:** a sample's root note (the one MPC's root note setting edits; its setter is base+0x29458c0) is the int
+  at `*(sample+0x130)+0x3e4`. From the 16 Levels object: `+0x110` -> `+0x110` -> track, `+0xb8` -> program (a drum program's
+  128 instruments: begin/end at `+0x2808`/`+0x2810`), `instruments[pad]`, `+0x22e8` -> layer 1, `+0x4a8` -> sample (its name,
+  a std::string, at `+0xa8`). Read 60 for an untagged WAV and the WAV's `smpl` unity note otherwise. A Moog lead tagged 62
+  measured C# (MIDI 37), as its file name says: the tag, not MPC, was off.
+- **A sample's audio** (read for pitch detection): `sample+0x170` is its audio object, a `SampleImpl` subclass (RTTI names):
+  a `MemorySample` (a 1.2 s test tone, fully in RAM) or a `DiskSample` (a 3.6 s Moog lead, streamed from its file).
+  MemorySample: `+0x18` is the sample's data object again and `*(+0x28)` the frames, interleaved 32-bit floats; the data
+  object (a make_shared payload) has channels, frames, rate and bits (32) as ints at `+0x0`..`+0xc`. A DiskSample keeps only
+  pinned regions in RAM, in 36 KB extents of a separate page pool, so it was read from its file instead: `sample+0x120` is a
+  JUCE File, its path text (`/data/TempProjects/Temp-Project_[ProjectData]/<name>.WAV` for project samples). Which class a
+  sample gets wasn't mapped beyond these two (length is a guess). YIN on the frames read 48.00 for the C3 tone and 37.10 for
+  the Moog, as on the computer.
+- **Pad Perform:** forcing the PadPerform "supported" bool makes the Sample boot in Pad Perform, and MPC then refuses 16 Levels
+  ("16 levels is not enabled because pad perform is active"). Its settings dialogue is built from touch components; the
+  Sample has no touchscreen. (Scale Mode no longer forces it, and no longer adds Scale to the Type cycle: holding 16 Levels
+  toggles it.)
+- **Recording:** 16 Levels hits recorded into a sequence (Overdub while playing) store the source pad's note with
+  `modifierValue0` = 0.5 + semitones/240 (`Tuning (coarse)`, active), so Scale hits keep their scale notes; played back with
+  Scale off they sounded at exactly the stored pitches (17 of 17). The project working copy
+  (`/data/TempProjects/Temp-Project.xpj`) is written when MPC stops, not on each change.
+- **Display refresh cost:** MPC double-buffers (fb 41/42) and redraws only what changed in the buffer going out, so a page
+  over its screen needs a shadow per framebuffer (with one, the page stayed on the glass under MPC's waveform after release;
+  fixed in draw handler 1.0.1). A refresh is a synchronous transfer to the SPI panel that MPC's own screen updates wait on:
+  a page refreshing the whole screen 16 times a second made pad hits up to 80 ms late (18 ms on average, measured against
+  an exact grid of injected hits in the USB audio). Sending only the rectangles that change removed it (no measurable delay).
+
+## 2026-11-08: inMusic's published open-source release read: hardware map, USB mux, `edisksd` mount defaults (offline; no device involved)
+
+Read the G1, G2 and Sample kernel trees and `edisksd` from <https://github.com/inmusic-software/az0x-open-source> (source only;
+details and the fetch recipe in `docs/AZ0X_SOURCE.md`, the Sample brief in `docs/MPC_SAMPLE.md`).
+- **Nothing contradicts a verified fact here.** Additions: product codes (Force ADA2; Live III ACVG, XL ACVC, One G2 ACVA3,
+  Key 37 G2 ACVR2, Sample AC50), SoCs per group (G1 RK3288, G2 RK3588/RK3588S, Sample RK3566), PREEMPT_RT everywhere.
+- **The Force/Gen2 "usb-mux" is a device-tree overlay switch** (`virtual-mux`, states `internal`/`external`, 25 ms before and,
+  on the Force, 1000 ms after a switch; Force select GPIO high = internal, with an SMSC USB5537B hub set up over I2C).
+- **`edisksd` mounts removable drives `nodev,noexec,nosuid,nosymfollow` unless `/etc/edisksd/main.conf` or the caller says
+  otherwise**; mount point `/media/<label>` with only `/` replaced, so spaces stay. This is the likely origin of the `noexec`
+  seen on drives. Not yet checked on a unit: `cat /etc/edisksd/main.conf`.
+- **Sample:** `&gpu` is disabled in the AC50 device tree; the Wi-Fi and Bluetooth nodes are in the shared base file but only
+  another product enables them (matches 2026-11-04: no Wi-Fi or Bluetooth hardware).
+- Not answered by the source: plugin hosting, skins, SMEX, update signing, whether LoadPin and dm-verity enforce.
+## 2026-11-08: Force, Live II, X: the USB-B socket is behind the internal hub, so no standalone USB gadget reaches a computer (device report + firmware images)
+
+A Force owner (firmware 3.10 stock with SSH, Windows 10) installed usb-audio 1.1.0: the addin loaded, MPC built no standalone
+gadget, the fallback built `mpcusbaudio`, the UDC read `configured`, and the PC saw nothing. His `/proc/asound/cards` listed
+our gadget as the Force's **own** card 5 ("MPC USB Audio at usb-ff500000.usb-1.7"), and the UDC stayed `configured` with the
+PC cable unplugged: the Force enumerates its own gadget. His `/sys/bus/usb/devices`, all under one internal hub `2-1`
+(`09e8:5040` "Force Hub"): `2-1.1` the USB-A sockets (his external hub with two controllers), `2-1.4` a JMicron `152d:0578`
+USB-SATA bridge (the SATA bay drive, `/dev/sda`), `2-1.5` `09e8:0040` "Akai Pro Force" (the pad/knob board: two class-01
+interfaces, a plain USB MIDI device), `2-1.7` our gadget. Nothing of the processor's is wired to the USB-B socket. (The entry above, from inMusic's published kernel sources, describes
+the mux driver itself, a `virtual-mux` overlay switch, and notes the Gen2 devices carry one too; this entry is what it means
+in practice, seen on a unit.)
+
+From the Force 3.10 image (`Force 3.10.0 Updater.exe` → `update.img`, `AZ01` header, xz ext4 rootfs; kernel 6.18.44-az01) and the
+Gen1 3.9.1 image: the device tree (`rk3288-az01-ada2.dtb`, "Akai Professional Force") has a `usb-mux` (`compatible = "virtual-mux"`,
+states `internal`/`external`, default `internal`) that re-pins the hub node (`usb5537@2d`, `smsc,usb5537b`, I2C-configured with a
+config blob naming "Force Hub") and resets it: the mux moves the hub's upstream between the processor's host controller
+(`ff500000`, `internal`) and the USB-B socket (`external`). The device port (`ff580000`, dwc2 OTG) is wired to hub port 7. MPC
+(same strings in the Force and Gen1 binaries: `/sys/devices/platform/usb-mux/state`, "failed to switch mux to external/internal")
+runs `/usr/bin/az01-usbmux-switch <state>` on entering Computer Mode; the script holds the SATA bridge in reset across the switch
+(byte-identical in both images). Nothing else in the rootfs (no udev rule, no unit) touches the mux. The same `usb-mux` node is in
+the Gen1 trees for the MPC Live II (`acvb`), X SE (`acv5s`), `acv5`/`acv8` and one of the two Key 61 trees (`az01-acvm`); the
+MPC One (`acva`), One+ (`acva2`), Key 37 (`acvr`) and the `az05` Key 61 tree have none, and on the Key 37 the standalone gadget
+goes straight to USB-B (verified since 2026-10-03). In standalone mode MPC builds **no** gadget at all on the Force (a gadget there
+would only reach the Force itself); on the Key 37 it builds `f_midi`. Both kernels have `f_uac2`, `f_midi`, `f_fs`, `f_ncm`/`ecm`/`rndis`
+and FUSE built in, no `cifs`/`nfs`/`usbip`, no `snd-virmidi`/`aloop`.
+
+Independent confirmation: the catalog's `force-link-audio` addin (macdigi) found the same USB5537B hub and mux on a Force and flipped
+it from standalone: the gadget enumerates on the computer, and every control except the touchscreen goes dark (the board is on the hub;
+the touchscreen is I2C). It streams the main mix over the network as Ableton Link Audio instead. Not run by us: the flip.
+
+Consequences, recorded in mpc-addin-usb-audio (branch `force-hub-mux`, host tests): the addin reads the mux at start and builds
+nothing when it says `internal`, logging why and pointing at `force-link-audio` (`hub_mux_check=0` overrides); as a backstop for the
+same wiring without a mux node, a gadget of ours that shows up on the device's own USB bus (`/sys/bus/usb/devices`, `1d6b:0104`,
+manufacturer `mpc-addin-usb-audio`) is removed again. README, `docs/DEVICE_TEST.md` section 7 and the catalog summary say the
+Force, Live II and X are out. `tested.json` is unchanged: its entries only mean "works". A USB audio mode on these models is only
+possible by flipping the mux and relaying the hub's devices back through the computer (the board is pure ALSA rawmidi in MPC:
+`snd_card_next`/`snd_ctl_card_info`, `snd_rawmidi_open("hw:%d,%d,%u")`, ~20 calls; the Key 37's board is the same kind, `09e8:0057`,
+`/dev/snd/midiC0D0`), with the SATA drive gone meanwhile unless served back over a USB network function. Not started.
+
+## 2026-11-09: a Caddy gateway in front of the addins' web pages, on the Key 37 and the MPC Sample (device)
+
+mpc-addin-gateway (Caddy 2.11.9, static, run by an addin library's script beside MPC at nice 19, idle I/O class, `GOMAXPROCS=1`)
+tested on a Key 37 (Gen1, 3.9.1.2) and an MPC Sample (1.3.0.12):
+
+- **Startup:** HTTPS on 443 about 4 s after MPC starts on the Key 37, about 1 s on the Sample. `tls internal` issues certificates
+  for bare IP addresses (served without SNI), and they verify against the device's own root certificate.
+- **Cost:** Caddy's RSS is 46-47 MB (Key 37) and 49-51 MB (Sample). On the Key 37 it takes 0% of a core idle and while
+  MPC plays, under 1% while relaying Remote's screen stream, and about 20% of one core over 200 back-to-back logged-in page
+  loads; MPC's own share didn't move (20-22% while playing). The Sample: 9% under the same load. Basic auth is a bcrypt
+  check (0.17 s on the Key 37 for a wrong password); a right one is cached after the first, then pages take about 20 ms.
+- **Routing:** FileBrowser, Remote (`/info`, `/screen.png`, and the multipart `/stream`, which arrives unbuffered; Remote has no
+  WebSocket) and Commander (its `/ws` WebSocket upgrades with 101, and its page shows "connected" in Chromium through basic
+  auth over `wss`) all work through the gateway's ports, with `Host: 127.0.0.1:<port>` as through a tunnel.
+- **Up or down** comes from the LISTEN rows of `/proc/net/tcp` and `tcp6`. On the Key 37, MPC's own `MPC Main Thread` holds
+  6740, 6750 and 41401, and `az0x-webserver` has 80. Nothing in that table tells MPC's ports from an addin's, which is why
+  the gateway lists only what manifests declare (`ADDIN_WEB_*`, `docs/ADDINS.md`).
+- **The MPC Sample's process name is `MPC Sample`** (`/usr/bin/MPC Sample`), not `MPC`. An addin that only starts in a
+  process named `MPC` never starts there (FileBrowser and Remote check only `MPC` today). Its `LD_PRELOAD` drop-in goes in
+  `/run/systemd/system/ac50.service.d/` (`/etc` isn't persistent; the service is `ac50`, the Key 37's `acvs`).
+- **Both devices' BusyBox (1.36.1) lacks `head -c` and `head -<N>`;** `head -n N` and `dd bs=1 count=N` work. A script made
+  on a desktop that uses either fails on the device.
+
+## 2026-11-10: Plugin Manager G2: a local zip of an installed plugin showed INSTALL forever (#782), offline only
+
+`scan_installed()` in `tools/plugin_manager_g2/src/manager.c` matches an installed plugin to a card by the `id` in its `mpc-plugin.json`. A zip put in
+`local-plugins/` is a card with id `local-<id>`, so it never matched: the card stayed "not installed" (INSTALL, no Remove), and the reporter had to rename
+`uninstall.sh` to `install.sh` inside the zip to remove a plugin. The match now strips the `local-` prefix. Offline test (`tests/run.sh` safety section, `drive localcard`
+on the fake MPC One): before the fix the local card was state=1 inst=0; after it is state=3 inst=1, Remove queues and APPLY reaches ready with the zip's `uninstall.sh`
+in apply.sh. Not yet checked on a device. A local zip whose `mpc-plugin.json` has no `id` is still matched by name only (the card is named after the file).
+
+### 2026-11-03: a plugin built with Akai's SDK works on MPC OS 3.9.1 (device, owner's test on a Force)
+- Akai's SDK example SimpleSynth, built unchanged with the SDK's `tools/build.py` (zig; arm32 needs GLIBC_2.27), was copied in the SDK
+  layout (`plugin.json`, `VST/simple-synth-arm32.so`, `Plugin Skins/`, `version.xml`) to `/sdcard/Synths/MPC SDK Examples - VST - Simple Synth/`
+  on a Force (MPC OS 3.9.1). One `pluginList-arm` entry was added by hand from its `plugin.json` (name, manufacturer, version, category,
+  `file` = the `file32` path, `uid` = the four-character code as hex, `MxSy` = `4d785379`, isInstrument, numInputs/numOutputs), MPC
+  stopped and `MPC.settings` backed up first. MPC listed it, it loaded and worked. So the binary sitting in `VST/` and an SDK skin both
+  work on 3.9.1's host.
+- What this means: the Plugin Manager and the installer can support SDK-built plugins on 3.9.1 by copying the folder into `Synths` and
+  writing the entry from `plugin.json` (file32 on Gen1/Force, file64 on Gen2), no `plugin-meta.xml` needed. Not built yet (ROADMAP).
+
+### 2026-11-11: the switch is called "External Plugin Support" in the released MPC OS 3.10.1 (offline, read from the 3.10.1.12 firmware and Akai's plugin SDK docs)
+- The MPC binary of 3.10.1.12 (Gen2 and Force images) has the label "External Plugin Support" (and "Enable Enhancements"); the string "VST2 Support" is not in it. The setting key is still `Enhancements.VST2Support` in `MPC.settings`. The "VST2 Support" wording in the entries above is what the 3.10.1.6 beta showed. User-facing text now says External Plugin Support; the Plugin Manager's on-screen hint (`manager.c`) still says VST2 Support until its next rebuild.
+
+### 2026-11-12: MPC OS 3.10.1 on a Gen1 Key 37 (device): user access, a stacked /etc, and addins after the update
+- Updated from 3.9.1.2 (MockbaMod) to 3.10.1.12 (`MPC 3.10.1.12`, AZ01 build 20261106). The stock root replaced MockbaMod; SSH
+  comes from Akai's user access (`/usr/lib/az0x/user-access/enable.sh`: copies `data-skel` to `/data`, then mounts a read-only
+  overlay `lowerdir=/usr/lib/az0x/user-access/etc-overlay:/etc` over `/etc`, then reloads sshd). Stock port 80 is Akai's
+  "AZ0X Web Server"; nothing else listens until addins load.
+- `/etc` is two overlays: the 3.x writable one (`upperdir=/data/system/etc/overlay`) and user access's read-only one on top.
+  The addin drop-in in the writable layer survived the update; writing `/etc` fails. Editing the file in the upper layer works,
+  but the read-only overlay shows the old content until `echo 2 > /proc/sys/vm/drop_caches`; then `systemctl daemon-reload`
+  sees it. The addin installer now does this (docs/ADDINS.md, "After a reboot").
+- The update removed `mpc-addins-reload.service` (root filesystem) and the drop-in's base libraries
+  (`/usr/lib/libforce_cursor.so`, `/usr/lib/mpc_midi_inject.so`); the stock unit sets no `LD_PRELOAD`. With the base emptied
+  and the unit restored, every addin loaded (commander, filebrowser, gateway, remote, usb-audio, tmpclean). The gateway's Caddy
+  serves on 443 beside Akai's port 80, no conflict. usb-audio's gadget, the DRM screen layout (card1, DSI-1, 800x1280, MPC maps
+  it rw-s) and MPC's `snd_rawmidi` imports are unchanged.
+- `Enhancements.VST2Support` is `1` and our plugins are still registered in `pluginList-arm` under `/storage/Synths`
+  (still mounted); they load in the bench, but none is in a `VST2 Plugins` folder, so (per 2026-10-31) the browser doesn't
+  offer them. Confirmed on this Gen1 device: after installing into `/storage/VST2 Plugins/` (release `install.sh -t`, or a copy
+  plus `tools/vst2_migrate.sh --json`) and one MPC restart, the browser listed Chordsmith (instruments) and Keyscope, NAM,
+  Stompbox and Tuner (effects, under the vendor), and each loaded from there (`/proc/<MPC>/maps`) with its skin; Tuner drew live.
+
+## 2026-11-08: drum-pad patch for Gen2 MPC OS 3.10.1.8 (device + offline)
+- 3.10.1.8 (`38fdde70994`) `/usr/bin/MPC` md5 `4280be03...` is a different binary from 3.10.0 and from the earlier 3.10.1.6 pre-release (md5 `2f918554...`), so the 3.10.0 patch was refused ("not compatible"). Sites were re-found by pattern (string xref of `DrumSynth:Multi`, the `mov w1,#8` pad counts, the colour loop); `gen2/make_patch_gen2.py` now knows `3.10.1`; script v9.
+- Offline: Unicorn emulation passes (8 names match, others fall through, 16 colour calls); BusyBox script test passes for 3.10.1.
+- Device (Live III, 3.10.1.8 rootfs, no kit): `install --confirmed` made `/data/mpc-drumpad/MPC`, MPC restarted on the patched copy (`/proc/<pid>/exe` md5 = patched), and all five addin preloads (skipback, commander, forcespoof, filebrowser, remote) are mapped. 16 lit pads confirmed by the user on the Live III.
+
+## 2026-11-15: the 16-pad patch survives a reboot on Gen2 through Addin Restore 1.2.0 (offline only)
+- **Why:** on Gen2 the 16-pad patch is a patched copy of MPC in `/data/mpc-drumpad` plus `/run/.../94-mpc-drumpad.conf`; a reboot empties
+  `/run`, so MPC came back stock. Only the mpc310-on-391 stick called `reapply`, and that stick is obsolete with the official 3.10.1.
+- **Addin Restore 1.2.0** (`tools/mpc_patch/addin_restore/`): the library is now open source (`src/addin_restore.c`), rewritten from the
+  unpublished 1.1.0 binary's behaviour (strings and aarch64 disassembly: guard `/run/addin-restore-done`, first `*.so` of each
+  `/data/mpc-addins/<name>` up to 16, MPC's current `LD_PRELOAD` first then the missing ones, `daemon-reload` and `restart acvs` 8 s later
+  from a double-forked child). New: when the 16-pad copy is installed and its drop-in is gone, the child runs the patch's saved
+  `reapply` (it refuses a copy made from another MPC) and the one restart covers both. The `.lua` and signed `.ini` are byte-identical to
+  1.1.0's, so MPC's signature check still passes. Built with Zig 0.13 (aarch64 needs GLIBC 2.17, armv7 2.4, nothing but libc).
+- **Catalog:** `drum-pad-layout` gets `"also_installs": {"aarch64": ["addin-restore"]}` (new key, `patch_check.py` validates it); the
+  Plugin Manager installs or updates Addin Restore before the 16-pad patch on Gen2, after its warning (plugin-manager PR).
+- **Offline:** 12 library cases under ASan/UBSan, the script's status/install/update (of a stand-in and of the real 1.1.0)/uninstall in
+  Docker for both CPUs, 21 manifest tests. **Not yet on a device:** a Live III reboot with both installed (expect one restart, then
+  PATCHED), and a reboot with addins and the 16-pad patch together.
+
+## 2026-11-15: Addin Restore 1.2.0 install failed on the device: `head -c` / `od -A` (device, Live III, MPC OS 3.10.1)
+Found in the Plugin Manager 1.3.0 device test. The 16-pad patch's APPLY installs Addin Restore first; its script checked the new `.so`
+with `head -c 4 | od -An -c`, which BusyBox 1.36.1 does not have (`head: invalid option -- 'c'`, `od: invalid option -- 'A'`), so it
+died with "the .so came out empty or broken" (exit 1) and the manager's APPLY went back to idle without restarting. The payload was
+fine. Fixed with `dd bs=1 skip=1 count=3` compared to `ELF` (installs on the device, 8808-byte `.so`); `test_script.sh` now fails on
+`head -c` / `od -A`. The catalog still pinned the old script until its pin moved to the fixed commit.
+
+## 2026-11-15: Plugin Manager 1.3.0 + Addin Restore 1.2.0 on a Live III (device, Gen2, MPC OS 3.10.1)
+Test of the 16-pad patch with the manager's detached APPLY and `also_installs`. Start: patch applied, old Addin Restore, manager 1.1.x.
+- **Passed:** manager 1.3.0 installs (`install.sh -t '/nvme/VST2 Plugins'`, ABOUT shows 1.3.0). Detached APPLY of the 16-pad patch restarted MPC
+  and the page showed "applied while MPC restarted. Now: patched.", 16 lit pads on 6W6, exe md5 `f9f37837...`. After a full reboot (no stick) Addin Restore
+  1.2.0 logged "16-pad drop-in written (reapply exit 0)", restarted MPC once, both drop-ins and the five addins came back, pads lit.
+  `mpc-drum-pad-patch.sh uninstall` (by SSH) restarted MPC to stock md5 `b24b7955...`, Addin Restore stayed.
+- **Failed, fixed (PR #921):** the `also_installs` step died with exit 1 (BusyBox has no `head -c` / `od -A`, see the entry above); APPLY returned
+  to idle with no restart. Worked once Addin Restore was installed by hand.
+- **Failed, fixed in the script (same PR as this entry):** after the patch is on, the manager's CHECK/UNDO read "unsupported". Inside MPC's mount
+  namespace `/usr/bin/MPC` is the patched copy (checksum `f9f37837...`, no stock build), so the script found an unknown build. The on-screen UNDO was not
+  tested until the fixed script is pinned in the catalog.
+- **Open (plugin-manager):** pressing APPLY again while the detached restart is slow launched it three times (three `openmpcpm-apply-*` units); no
+  "restarting" feedback, so it looked as if nothing was happening.
+
+## 2026-11-15: SDK claims re-tested on a Key 37 (device, Gen1, MPC OS 3.10.1.12)
+Checks of the Akai SDK (`vendor/mpc-plugin-builder-sdk` @ febd2ca) against the hub's findings; table in SDK-PORTING.md.
+- **Q-Link banking (Stompbox, 16 Q-Links a page):** tapping a control moved the 4 knobs to its bank, as the SDK says. Before any
+  touch the knobs drove thresh/attack/level/release, not bank 1. Not tested: whether the Q-Link bank button cycles banks.
+- **Parameter-0 nudge (NAM):** on insert NAM read its first model, then its last one 170 ms later, so the insert nudge happens on
+  3.10.1.12. STOP (stopped, and after PLAY) caused no model change. The STOP nudge was seen on a Live II with 3.9.1 only.
+- **`.xpl` presets (Chordsmith):** the INSTRUMENTS tile is drawn; a short tap (not a ~300 ms hold) lists the shipped
+  `Presets/0000-Default.xpl` and loads the plugin from it. A preset saved on the device went to
+  `MPC Documents/Plugin Presets/Instruments/<plugin folder>/` with `<state>` (JUCE base64) and a hex `uid`, not `<state64>`. Seen
+  in Chordsmith: the PRESET field stays blank after loading Default, and two labels are clipped.
+- **Probe skin:** `MenuOverlay` with `replacementStrings` exactly as SDK 3.3: blank rows (a checkmark on the current one), a tap picks
+  nothing, a tap outside does not close it; only the MENU button leaves. `NonZero/` never hid, in either the "Show" or the SDK "Hide"
+  shape; `IndexedEnabling` worked in both. `Meter` v3 followed its parameter; `Plotter` v2 loaded but drew nothing.
+- **`"automatable": false` (a Keyscope build with the wrapper's `"automatable"` flag, #925; `hold` and `status` off):** both were missing from Grid
+  view's automation "Add New > Insert 1: Keyscope" list; the on-screen Hold toggle still worked. Not tested: a Q-Link on Hold.
+- **Not tested yet:** block size 64.
+
+## 2026-11-16: Plugin Manager 1.3.0 on-screen APPLY, CHECK and UNDO of the 16-pad patch: passed (device, Live III, MPC OS 3.10.1)
+Follow-up to the 2026-11-15 entry, with the fixes of #921 (BusyBox), #922 (script reads our own copy as stock) and plugin-manager #15 merged (a local aarch64 build
+of main, `.so` md5 `8778086c...`, put on the device; one MPC restart to load it). Start: stock MPC, Addin Restore removed.
+- APPLY on the PATCHES page: companion step "patch addin-restore (for drum-pad-layout) install: exit 0, now patched", then the detached restart; the status after it read "patched". The restart took much less time than the first run.
+- CHECK with the patch on: `patched` (was "unsupported"). UNDO on screen: `uninstall (detached): exit 0, now stock`, exe md5 `b24b7955...`, `94-mpc-drumpad.conf` and `/data/mpc-drumpad` gone, Addin Restore stayed.
+- **Open (UX):** the "Restarting MPC…" and result messages are on the status line of the main page, which you do not see while on PATCHES. Show them on the PATCHES page.
+- Not re-tested: the double-tap guard on a device (offline test only), Gen1/Force.
+
+## 2026-11-16: CV outputs through the internal `Private` rawmidi port (community lead, offline only)
+A community report says the CV jacks are fed by the ALSA rawmidi port `Private` (usually `hw:1,0,1`): 16 slots, each two CCs on channel 16
+(`BF 00 xx BF 01 yy`) forming a 14-bit value, 0x7F/0x7F = 5 V. `/usr/bin/MPC` in the stock Gen1 and Force images contains `CvPort`,
+`CvPortAndData`, `Private`, `snd_rawmidi_write` and `hw:%d,%d,%u`, which fits (offline). **Not measured on a device.** Details, open questions and a draft
+recipe in `docs/CV_OUTPUTS.md`.
+- Live III (device, OS 3.10.1, read-only, same day): `Private` is `hw:0,0,1` on card 0 (MPC's own card; `Public`, `Private`, `DIN-A`, `DIN-B`), held open by MPC with
+  ~640 KB out / ~175 KB in, so it is a busy link (the Live III has 4 stereo TRS CV/Gate outputs, so CV may share it). Find it by name; not written to.
+- **Device capture (Live III, OS 3.10.1, same day):** a read-only static `strace` of MPC while a CV track played shows 6-byte writes `BF 00 hi BF 01 lo` (14-bit, CC0 = MSB, CC1 = LSB, 0..16382) to the `Private` output at ~250/s for the active slot; slots 1..15 and the CC numbers not yet observed. Plugin writes to a slot MPC is driving would be overwritten. `docs/CV_OUTPUTS.md`.
+
+## 2026-11-18: drum-pad patch adds 8X8 and 9X9 (offline)
+
+8X8 and 9X9 (sd88me's Gen2 circuit-solved 808 and 909, from mpc-vst-TR-MPC) are in the drum-pad patch's name table (10 names;
+script version 10), rebuilt for every supported MPC: Force 3.9.1.2, Gen1 3.10.0 and Gen2 3.9.1 / 3.10.0 / 3.10.1.8 / 3.10.1. Gen2
+3.9.1's cave fills its gap exactly (0x4b3b908-0x4b3b980; its table has its own zero run, checked). Tests, offline: the armv7 matcher
+under qemu, `test_gen1_emu.py` and `test_gen2_emu.py` under Unicorn for all five (8X8 / 9X9 match, the others unchanged), and the
+Gen1 and Gen2 script tests in BusyBox (14 and 89 checks, all four Gen2 builds). The Force script test was not run (its fixture,
+an MPC with the old Machinedrum-only patch, was not at hand). The template had lost the "run from inside MPC" fix that was made in
+the generated script on 2026-11-15; it is back in `script.template.sh`, so a regenerated script keeps it. Not on a device yet;
+`catalog/patches.json` still pins the previous script (its URL and sha256 move to this commit once it is on main).
+
+## 2026-11-19: `uninstall.sh` left the plugin folder behind on MPC OS 3.10.1 (device, Key 37, Gen1, MPC OS 3.10.1.12; fix offline only)
+
+Found while device-testing a third-party release zip made by `sdk_release.py` at 864411da (issue #1037). `sh install.sh -y` picked
+`/storage/VST2 Plugins` by itself and installed there. `sh uninstall.sh -y` then removed the `MPC.settings` entry, printed
+"Removed", exited 0 and left the whole plugin folder (131 files): the uninstall template had no drive lookup and only ever
+looked in `/sdcard/Synths`. `uninstall.sh -y -t "/storage/VST2 Plugins"` removed it, and `MPC.settings` was then byte-identical
+to the copy taken before the install. The settings entry stayed gone across that MPC restart with the folder still present.
+
+Fix: without `-t`, `tools/release/uninstall.sh` now looks for `<drive>/VST2 Plugins/<skin>` on the drives `install.sh` uses, in
+the same order, and falls back to `/sdcard/Synths`. If there is no folder to delete it prints a note instead of only "Removed".
+Offline only so far: two new `InstallerTest` cases in `tools/test_catalog.py` (they fail on the old template), and the full suite
+passes (218 tests). Not re-run on a device. Releases made before this carry the old `uninstall.sh`, so `catalog_check.py` now
+warns that theirs differs from the current template, and on MPC OS 3.10.1+ they still need `-t`.
+
+## 2026-11-21: the PR check judged a sibling's release as the entry's own; stale pins shipped old installers (offline only)
+
+Reproduced offline on #1041 (8X8). **Release selection:** `tag_prefix()` cut a tag at its first digit, so `8x8-vst-v1.0.0`,
+`9x9-vst-v1.0.0`, `8w8-vst-v1.3.1` and `9w9-vst-v1.3.1` all gave `""` (`cw78-vst-v1.3.1` gave `"cw"`), and `--require-portable <id>`
+built only that entry, so `shared_repo` was false: 9X9, published three seconds later, was taken as 8X8's newest release
+("expected one asset matching 8X8-*-mpc-aarch64.zip, found 0"). A full build was unaffected, which is why it passed after merge. The
+tag prefix now starts at a literal `v<digits>` (a digit-leading name stays whole; a tag with no `v` falls back to the first
+number) and `build(all_entries=...)` decides "shared repo" from the whole registry in the PR check as well (3 tests; the suite
+is otherwise unchanged: one add-in installer test, `AddinTest.test_installer_shell_tests`, fails in the container on `main` too, cause not investigated).
+**Stale installers:** the 8X8/9X9 release workflows were pinned to `606d78b` (2026-11-19, before the `uninstall.sh` fix of
+2026-11-19 above) and the older ports to `70c1623`, so 8X8/9X9 1.0.0 carried the old `uninstall.sh`. `catalog_check.py` only warns
+and `--require-portable` ignores warnings. 1.0.1 (2026-11-20, pinned to `122ac4e`) checks clean: `install.sh` 225 and `uninstall.sh`
+94 lines, both 0 warnings. The 1.0.0 tags and releases were deleted, so reviews that quoted their SHA-256 went stale. Also found:
+the plugin repo's `tested.json` has 7 records and none has an `id`, so with several entries in the repo none of them counts for any
+entry: by the build's own rule the six listed entries of that repo (6W6, 8W8, 9W9, CW-78, TR-MPC, Tap FX) are Listed, not Verified (the live cards were not looked at). The docs and the review checklist now say so.
+
+## 2026-11-20: `vst2_migrate.sh --json` wrote a plugin.json naming a binary that is not in the folder (offline only)
+
+Plugin Manager issue open-mpc/plugin-manager#46 (MPC One+, MPC OS 3.10.1.12): a Manager installed from the universal zip has
+`openmpc_pm_g2-arm32.so`/`-arm64.so` and a plugin.json naming them. A failed self-update still ran `--json` on the folder, which
+took `file=` from the old MPC.settings entry (`openmpc_pm_g2.so`), wrote that name as `file32`, and MPC stopped listing the
+Manager. `--json` now keeps a plugin.json whose binary for this CPU is in the folder, and never writes a name that is not there
+(it exits 1 and leaves plugin.json as it was). The Plugin Manager also runs it only after a successful install now. Tested offline
+(the Plugin Manager's vst2 test section); not yet on a device.
+
+## 2026-11-22: Addin Restore did not find the content drive of an MPC One G2 (device report, #1040; the fix offline only)
+
+Reported by a user on an MPC One (Gen 2, MPC OS 3.10.1.12, aarch64): `addin-restore-patch.sh` 1.2.0 `status` said
+`unsupported supported=0 reason=no-root` and `install` refused, because `find_content_root()` only tried `/nvme`, `/sdcard` and
+`/data/UserData`. On that unit `/nvme` and `/sdcard` are empty directories on the read-only root (their `.mount` units need the
+`inmusic,nvme-fitted` / `inmusic,internal-sd-fitted` device-tree flags, which are absent) and `/data` holds only the loopback image;
+`MPC Documents` is on `/storage` (`/dev/loop0p1`, exfat, from `storage.mount`, flag `inmusic,acvs-loopback-content`). It also blocked
+the 16-pad drum layout patch, which lists addin-restore under `also_installs` on aarch64. The script now tries `/storage` last, so a
+device that resolves `/nvme`, `/sdcard` or `/data/UserData` today keeps the same root; `catalog/patches.json` pins the new script.
+**Verified:** on the reporter's unit, with the one-line change, `status` returned `/storage` and `supported=1` (their report). Offline
+here: the old script gives `no-root` on a simulated `/storage`-only layout and the new one `stock supported=1`, installs under
+`/storage/MPC Documents/Devices/Addin Restore`, is idempotent and uninstalls; with several roots present `/nvme` wins, then `/sdcard`.
+**Not verified:** `install` and the restore after a reboot on a One G2, and whether MPC 3.10 on that model scans `/storage/MPC
+Documents/Devices` for device scripts (if it does not, the patch installs and never runs). The Lua fallback list (`/nvme`, `/sdcard`,
+`/data/UserData`) is unchanged: it is only used when `debug.getinfo` is missing, and the `.ini` `checksum=` (unchanged since the first
+script) is not the sha256 of the Lua, so it cannot be regenerated here. `test_script.sh` has a `/storage` case (needs Docker; not run).
+
+## 2026-11-22: the Patches check failed on ubuntu-latest (26.04): uutils' dd truncates `dd 1<>file` (CI only; the device is not affected)
+
+`ubuntu-latest` became Ubuntu 26.04 (runner image 20261116.202.1), whose `dd` is uutils coreutils 0.10.0 (`/usr/lib/cargo/bin/coreutils/dd`).
+`mpc-drum-pad-patch.sh` writes each patch region with `printf ... | dd bs=1 seek=N 1<>file`. **Verified in CI on that image:** after
+`printf 'ABC' | dd bs=1 seek=16 1<>f` a 1 MiB file is 19 bytes (truncated at the end of the write), while `dd of=f bs=1 seek=16 conv=notrunc`
+keeps its 1048576 bytes. In `test_patches.py` the first region write therefore cut the stand-in binary short, the md5 check failed, the
+script printed "checksum mismatch after patching; restoring the original" and **exited 0**, so `test_confirmed_install_needs_no_typed_word_then_undo`
+saw the stock md5 (`#1084`'s PR run and the `main` push run). On the same image `test_hwremap_patch.py` (31 tests), `test_drive_exec.py`
+(20) and `test_auto_exec.py` pass, and `test_patches.py` passes (21) with BusyBox's applets first on PATH (BusyBox 1.37.0 on the image; the
+device has 1.36.1). `coreutils-from-gnu` cannot be installed beside the image's `coreutils-from-uutils` (apt reports a conflict), so
+switching the runner back to GNU is not a one-line fix. **Fix:** `test_patches.py` links BusyBox's applets for the tools the device scripts
+use and puts them first on PATH (and skips with a message when only uutils' dd is available), and `patches.yml` installs `busybox-static` and
+runs on `ubuntu-latest` again (the `ubuntu-24.04` pin of #1086 is gone). The device script is unchanged: it is pinned by hash in
+`catalog/patches.json` and works on BusyBox and GNU; its portable form, for the next script version, is `dd of="$F" bs=1 seek=N conv=notrunc`.
+**Not verified:** that BusyBox 1.36.1 on a device accepts `of=`/`conv=notrunc` (BusyBox documents both; not run there), and whether other uutils
+`dd` cases differ.
+
+- **Catalog build: download cap raised to 128 MiB (2026-11-22, CI log + release API; fix tested offline only).** The `g2-stick-v2.0.0` stick zip is 72,916,787 bytes, over the 64 MiB cap in `tools/site_downloads.py`, so "Copy the Install page's downloads" failed on every push to main (PR runs skip that step, so they stayed green). Both that cap and the Install page reader (`drivewrite.js`) are now 128 MiB. Not yet checked on a real stick or in the deployed Chrome page.
+
+## 2026-11-23: an SDK-format zip from `tools/sdk_zip.py` loads on MPC OS 3.10.1 by folder copy (device, MPC Live Gen1, MPC OS 3.10.1)
+
+Nepenthe 1.0.2's `-mpc-sdk.zip`, made by `tools/sdk_zip.py` from the release's armv7 and aarch64 zips, was unpacked in place of the
+per-build folder at `/sdcard/VST2 Plugins/ikloX - VST - Nepenthe/` with MPC stopped and no settings edit (root was used only to do the
+swap). The folder held `nepenthe-arm32.so` and `nepenthe-arm64.so` at its root, a `plugin.json` with both `file32` and `file64`, and no
+`plugin-meta.xml`. After MPC restarted the plugin was listed, loaded and worked with its skin drawn (owner's check on the screen), and MPC
+left `MPC.settings` byte-identical to a copy taken before the swap. The per-build folder was put back afterwards.
+
+So on a Gen1 unit on 3.10.1, MPC takes the `file32` binary from a folder that holds both, and binaries at the folder root (not in the SDK's
+`VST/`) load, as `sdk_zip.py` assumes. This is the first device result for the format, which RELEASING.md described as offline only.
+**Not verified:** Gen2 (`file64`), the Force, other plugins (REV-246 and Costello Reverb's SDK zips pass `catalog_build.sdk_check` but
+were not loaded), a project saved with the per-build folder reopening on the SDK one, and the catalog site's hand-copy download.
+
+## 2026-11-21: the "empty MPC mode slots" 0x2090, 0x2092, 0x2099 are retired `ModeID` values (offline, from the binary, not run on a device)
+
+Details, addresses and the feasibility notes are in `docs/MPC_MODES.md`. Verified facts only:
+- MPC's `ModeID` enum has screen modes `0x2080..0x20a4` (3.10.1) and popups `0x3080..0x3112`. In `getModeName` (Gen2 3.10.1
+  `b24b7955`: `0x1bed7c0`), 0x2090, 0x2092 and 0x2099 are the only mode-range values with no name. The same three holes are in Gen2
+  3.9.1, 3.10.0, 3.10.1.8 and 3.10.1, Gen1 3.10.0 and Force 3.9.1.2. New modes are appended at the end (0x20a3 Activation in 3.10.0,
+  0x20a4 Developer in 3.10.1), and the only rename is 0x2083, Channel Mixer → Track Mixer.
+- In 3.10.1 `b24b7955`, nothing is registered for the holes: there is no controller `Mode` object (the only inserts into the
+  `std::map<int, Mode*>` are the 68 calls at `0x1631058..0x1631494`), and the touch UI maps them to `TouchDummyPage` (`0x38895cc`,
+  table `0x6712c58`). 0x2090 is still a member of one "sequencer family" bitmask (`0x13331` at `0x16352c4`). 0x2092 and 0x2099 are never
+  loaded as immediates.
+- Name → ID (`0x1bee9e0`, used by Lua `engineMode.RequestModeChange`) compares `getModeName` strings, so a hole is not addressable
+  until something gives it a name. An ID without a controller `Mode` counts as available (`0x1beafc0` returns 1).
+- Modes are compiled C++ (name switch, `*Mode` controller objects, `Touch*Page` pages). `Resources/Pages` and `ACVS/layout` JSON
+  define no modes (Gen2 3.10.0.23, Force 3.10.1.8), so a mode cannot be added by resources alone. 3.10.1 contains a Hermes
+  `TouchJSUIPage` (`Resources/jsui`, `binary.hbc`), but nothing constructs one and the Force 3.10.1.8 image has no `jsui` folder.
+- `tools/mpc_patch/modeslot` (proof-of-concept shim naming 0x2090 "Open MPC") builds, and its offline tests pass: `build.sh test`
+  (aarch64 under qemu, hooking a stand-in with the same entry instructions) and `build.sh check` against the official 3.10.1
+  binary (build-id `8b28179d…b837`; entry `d503233f a9be7bfd 2a0003e1 52862240`; no BTI property note). Not loaded into MPC yet.
+- **Device, 2026-11-22 (Live III, 3.10.1 with the drum-pad copy `b4283ece` bound over `/usr/bin/MPC`):** the drum-pad copy keeps
+  the build-id and `getModeName`'s entry (its changes start at `0x17b20a9`). With `modeslot.so` appended to `LD_PRELOAD` in a
+  `/run` drop-in (`99-modeslot.conf`), MPC logged `modeslot: installed: MPC 3.10.1.12 (f088e9c8427) ...`, the entry in the running
+  process read `ldr x16, #8; br x16; <hook>`, and MPC stayed up (no crash after a minute). Not yet tried: entering the mode (needs a
+  Lua `RequestModeChange("Open MPC")`), `GetAvailableModes`, save/reload with it as the last mode.
+- **Device, 2026-11-22, entering the slot (Live III, shim loaded):** a signed Lua device script calling
+  `mpc.engineMode.RequestModeChange("Open MPC")` (dot form) from `HandleTimer` was accepted: `CurrentMode` went
+  Main Mode → "Open MPC" and the screen showed MPC's placeholder page ("page coming soon", `TouchDummyPage`). MPC did not crash, but
+  the mode buttons did not leave it (no further mode change logged): with no controller `Mode` object for 0x2090 nothing handles
+  them. An MPC restart (script removed) got out. `mpc.engineMode.GetAvailableModes` is nil in 3.10.1, and `mpc` is nil at script
+  top level (only from `OnLoad` on).
+- **Offline, 2026-11-22: modeslot v2.** `TouchDummyPage`'s "page coming soon" is a PNG drawn through
+  `juce::ImageCache::getFromMemory` (not text). The MENU grid stores its tiles by mode name in `MPC.settings`
+  (`ModeMenuPage<p>Slot<s>`, read on the Live III). MPC registers one controller object for Main, Track View, XYFX, Clip
+  Matrix, Navigate, Arrange, Clip Editor and Grid View. The shim now hooks five functions (name, borrowed Main controller,
+  current mode, page picture, MENU icon). `build.sh test` and `build.sh check` pass. Not yet on a device.
+- **Device, 2026-11-22: the slot works as a mode (Live III, modeslot v2, six hooks).** The MENU grid ignored
+  `ModeMenuPage2Slot13 = "Open MPC"` in `MPC.settings` until hook 6. The grid is built from a list of allowed modes
+  (`0x154da40`), and the loader (`0x154c7a0`) only moves modes already in it. With the slot appended to that list it is
+  a tile with our 70×70 icon. Tapping it shows our 1280×800 PNG instead of "page coming soon". Main and Menu leave it
+  (Main Mode's controller registered for 0x2090). Play/Stop and the other controls work while in it (user). The settings
+  entry survived MPC restarts.
+- **Device, 2026-11-22: Mode Slot 0.1.0 as an addin (Live III).** The zip's `install.sh -y` installed to
+  `/data/mpc-addins/modeslot`, added it to the `/run` drop-in, restarted MPC and confirmed MPC loaded it. With no
+  `MPC.settings` entry, MPC put the "Open MPC" tile on the MENU grid itself (with its icon). Tapping it opens the page,
+  and Main or Menu leave it (user). The shim did not stand aside (nothing else claims 0x2090 there). Not yet tried: a
+  reboot (Addin Restore should put it back), `uninstall.sh`.
+- **Device, 2026-11-22: the live page host works (Live III, Mode Slot 0.2.0 + `demo/pagedemo`).** In the slot the
+  demo's frames replace the placeholder, and taps, drags and releases reach it as `down`/`drag`/`up` (hundreds of events
+  in its log), along with `enter`/`leave`. The moving bar shows that frames written between touches get drawn, so the
+  1×1 repaint poll keeps running. MPC did not crash. The page is **1280×628** (between MPC's top and bottom bars), not
+  1280×800: a 1280×800 frame was scaled to fit, and the touches no longer lined up with it. Drawn at the reported size,
+  the cross sits under the finger (user). The first demo redrew for every drag event (a 3 MB PNG each) and fell behind;
+  reading the whole batch of events first, then drawing once, made dragging feel much better (user). The shim now
+  resends `size` every 2 s, so an app started while the page is up learns the size.
+- **Device, 2026-11-22: full height (Live III, modeslot shim with `setBounds`).** Other modes keep a 110 px header
+  band above their page; Developer mode's page runs from y=0 to 738 with only the bottom tab strip (0x2090's placeholder
+  page: 0,110 1280×628). The shim now stretches the page to 0,0 1280×738 on entering. Two device findings:
+  - **The touch UI's member at `+0x6268` is not the page.** It is a holder, and the page pointer is at holder `+0x300`
+    (read from MPC's memory; the holder's getter `0x3881960` is `ldr x0, [x0, #0x300]`). The first build called
+    `setBounds` on `this + 0x6268 + 16` and crashed MPC on entering the slot; MPC restarted itself. The shim now
+    follows the holder and acts only on an object with `TouchDummyPage`'s vtable.
+  - **The header band is a sibling drawn after the page.** Each mode's page sits in a 1280×738 wrapper. The slot's
+    wrapper holds the page and a 1280×110 header component, in that order, so the stretched page was drawn under a
+    black band (user: "top row is cut"). Moving the page to the end of the wrapper's child list (juce::Component:
+    parent at `+0x18`, child array at `+0x40`, count at `+0x4c`) fixed it: the Plugin Manager page fills the screen
+    from the top to the bottom strip, and the header and tabs take taps (user).
+- **Device, 2026-11-22: the whole screen, and the Plugin Manager in the slot (Live III).** The page's parent is the
+  mode's wrapper (vtable `0x7d7fae0`, 0,0 1280×738, one per mode under a 1280×800 parent; MPC's bottom strip is a
+  separate 0,738 1280×62 component drawn before the wrappers). Stretching the wrapper to 800 as well gives the slot the
+  whole screen. The Plugin Manager's daemon draws all five skin tabs there with its own tab bar in the strip, six card
+  rows on PLUGINS (its own engine instance pages by 6), and the status line fitted to its box. Tabs switch, and leaving
+  and coming back works (user). No crash in the log.
+- **Device, 2026-11-22: test restarts fill MPC's filmstrip RAM disk.** After about ten MPC restarts in a day
+  `/var/volatile` (3.9 GB tmpfs) was 100% full (5,362 `temp_*.img`), free RAM was ~350 MB and the Plugin Manager warned
+  that skins would draw black. Deleting `/var/volatile/tmp/filmstrips/temp_*.img` with MPC stopped freed it (free RAM
+  4.6 GB). Clear it during device test sessions that restart MPC often.
+- **2026-11-22: the shim moved to open-mpc/plugin-manager (`modeslot/`).** It is now packaged with the Plugin Manager,
+  whose daemon draws the slot's page; the slot is named "Plugin Manager" and its MENU icon is the Open MPC logo. This
+  section keeps the history under the old path `tools/mpc_patch/modeslot` and the old name "Open MPC".
+- **Device, 2026-11-23: the zip path from scratch (Live III).** With the old Mode Slot removed by its own `uninstall.sh` and the
+  Plugin Manager folder replaced from `OpenMPC-Plugin-Manager-2.1.0-Gen2.zip` (unzipped into `VST2 Plugins`), `Mode-Slot-0.4.0`'s
+  `install.sh -y` installed the addin and restarted MPC. MENU showed a "Plugin Manager" tile with the Open MPC logo. The old
+  tile name stays in `MPC.settings` (`ModeMenuPage2Slot13 = "Open MPC"`, a name MPC no longer knows); whether MENU
+  shows anything for it was not checked. The tile first showed the fallback page (the installed background-server daemon was
+  the old one); loading the plugin once replaced the daemon (`bg_heal`), and the tile then showed the full-screen Manager 2.1.0
+  with its tabs, details, keyboard and menus (user: "works ok").
+- **Device, 2026-11-23: the Plugin Manager app (one addin, no plugin needed; plugin-manager `modeslot/app`).**
+  `Plugin-Manager-App-2.1.0`'s `install.sh -y` (after removing Mode Slot) restarted MPC; the shim ran the app's start script,
+  which unpacked the skin into `/run/openmpc-pm-app`, stopped the plugin's daemon in the `openmpc-pm-daemon` unit and
+  started the app's own there (log `pm-app: stopping the other daemon ... started`). The tile, the full-screen Manager and
+  the web page on :8790 (version 2.1.0) worked without loading the plugin (user). **Reboot:** MPC started without addins;
+  Addin Restore wrote the drop-in at 15.7 s and restarted MPC at 25 s; the shim started the app at 26 s and it replaced
+  the plugin's daemon, which the plugin's own launcher had started at 15.7 s (its once-per-boot guard then left the app's
+  alone). **Bug found and fixed:** cards past the first ~120 thumbnails showed one picture (the page table's option
+  lists, ~3,600 characters, were cut at 1,500 by the page's loader).
+- **Offline, 2026-11-23: Mode Slot profiles for Gen1 MPC and Force, MPC OS 3.10.1.** The shim's 32-bit ARM version (open-mpc/plugin-manager,
+  `modeslot/`) has a profile for the Gen1 MPC 3.10.1 build (`851d050e...`) and for the final Force 3.10.1 build (`1d935334...`; not the
+  3.10.1.8 pre-release, `02639aca...`, which would have been refused). Addresses and what differs from Gen2 (hidden result pointer is `r0`,
+  `Rectangle<int>` in four registers, long-branch veneers, `strd` prologues, `.ARM.exidx` for function starts, `b`-table switches, 4-byte
+  Component layout) are in `docs/MPC_MODES.md`. Done offline only: found from the update images, checked against both binaries by
+  `check_profile_a32.py` (six deliberate profile errors are each reported), and the hooks run through the real patching engine on 32-bit
+  ARM under qemu-user. Not yet on a device (no Gen1 MPC; the Force is on an older MPC OS); the compat emulator runs the real firmware.
+  Also fixed by the 32-bit test: the live page host took the `decodeImage` vtable slot in units of 8 bytes.
+- **Offline, 2026-11-24: the shim on the real Gen1, Force and Gen2 binaries (user-mode emulation).** Running each update image's real `MPC`
+  in a chroot with the shim preloaded (arm32v7 / arm64v8 under Docker binfmt; modeslot/real_mpc_test.sh): Gen2 3.10.1, Gen1 3.10.1 and
+  Force 3.10.1 print `modeslot: installed:` and MPC's own startup runs on; Gen2 3.10.0, Gen1 3.9.1 and the Force's 3.10.1.8 print
+  `modeslot: refused: unknown MPC build-id` and MPC starts as before. MPC stops later for lack of a display (as it does without the
+  shim). The UI path (the tile, the page) was not run: QEngine's full emulation of Gen1 3.10.1 did not get through boot on this host
+  (the guest's 90 s wait for its data device expired under TCG; the harness waits for MPC's first start were fixed-length).
+
+## 2026-11-22: a Quad Cortex mini over USB on a Key 61: silent unless the host plays to it; MPC rejects it as audio device on the rate (device, Key 61, Gen1, MPC OS 3.10.1)
+
+Tried bringing a Neural DSP Quad Cortex mini (`152a:892f`, class-compliant USB audio) into MPC, first as a plugin track
+(MPC USB Bridge 0.2.3, `noxed-mpc-usb-bridge`), then as MPC's own audio device in Preferences. Everything here was seen on the
+device; the user played the guitar through the QC during each capture.
+
+- **How the QC enumerates.** High speed on `ehci-platform` (`usb-ff500000`, a USB-A socket behind the Key 61's internal hub
+  `09e8:504b`), ALSA card `mini`: playback and capture, 8 channels each, S32_LE (24 valid bits), **48000 Hz only**, 125 µs packets.
+  Playback runs in **implicit feedback** mode: its sync endpoint is the capture endpoint (0x82 IN). The Key 61's own cards
+  are `M61` (`09e8:004b`, the keybed's USB audio, full speed) and `ACVM` (internal, not USB).
+- **The QC sends only zeros unless the host is also playing to it.** A capture-only stream delivers frames at the right
+  rate (288000 frames in 6 s), but every sample on all 8 channels is exactly 0. With a second stream playing silence to the QC's
+  playback side, capture carries the signal: ch1 -4.3 dBFS peak / -16.9 RMS, ch2 -5.0 / -16.8, ch3 -21.3 / -34.5, ch4 at the noise floor,
+  ch5-8 zero (QC output set to USB 1/2). Capture and playback can be held by **different processes** (MPC's plugin captures, a
+  helper plays) when both use the same period and buffer (128 / 1024 frames at 48 kHz); no xruns in about 20 minutes.
+- **Capture buffer size mattered (cause not known).** With `snd_pcm_set_params(..., latency)`, a 100 ms or 21.3 ms latency made the
+  first `snd_pcm_readi` fail with EIO and 0 frames, and the stream status never left Stop; 5.3 ms worked every time.
+- **MPC USB Bridge 0.2.3 on the QC:** STATUS STREAMING (`S32 8ch 48.0 kHz (measured 48.00) -> MPC 44.1 kHz, period 128`) but
+  `peak -inf`, because it opens capture only, takes channels 1-2 and never plays to the device. With the helper above running it
+  worked well (user: "tremendously well"), latency reported as 20.1 ms. Other findings: it sends an UpdateDisplay whenever its
+  status text changes, checked every 500 ms, so while audio plays the plugin-picker menu on its track jumps and selects the wrong
+  item (the menu rebuild described in `docs/EMULATOR_PORTS.md`); its report's "Seen, but cannot open audio" verdict is wrong while
+  the Bridge itself holds the capture (EBUSY, owner is MPC's own thread). Reported upstream (molgino/noxend-mpc-plugins#4).
+  The catalog listed it with no installable version: the repo was renamed to `noxend-mpc-plugins` and the registry still named
+  the old one (fixed in #1101).
+- **Installing that release by hand:** the Key 61 has no `/sdcard/Synths`; its plugins are in `<drive>/VST2 Plugins` on the
+  attached drive. The release's `install.sh` is an older template that defaults to `/sdcard/Synths`, so it needs
+  `-t "<drive>/VST2 Plugins"`; with that it installed and MPC restarted cleanly. `/data/Settings/MPC/MPC.settings` and
+  `/media/az01-internal/Settings/MPC/MPC.settings` are the same file (same inode).
+- **Recording a plugin track's sound:** arming the plugin track records MIDI, not audio. The audio track's input list has no
+  Resample entry on this device (seen by the user), even though `/usr/bin/MPC` contains the strings "Resample L", "Resample R"
+  and "Resample L+R". The Sampler's Resample input does record it.
+- **The QC as MPC's audio device (Preferences):** MPC reads the card's mixer controls ("Ignoring non-boolean control Playback
+  Channel Map", ...), then logs `Error: 44100 may not be a supported sample rate on the external device. Code: -22, Message:
+  Invalid argument` twice and `Failed to open ALSA device for capture hw:2`. It opens the device **by card index** (`hw:2`),
+  shows the same error on screen, and falls back to the Key 61's own audio: `Audio 44100Hz; 2-in; 4-out; 192sample buffer`.
+  So on this device MPC's period is 192 frames, not 128. The rate is the only refusal seen; no vendor or model check showed up.
+- **Userland for audio work on this Key 61:** no `arecord`/`aplay`, no `/usr/lib/alsa-lib/` (so ALSA has no speex or libsamplerate
+  converter, and `plughw:` would fall back to linear interpolation), no `/etc/asound.conf`, BusyBox 1.36.1 without `pkill` or
+  `head -c`. `libasound.so.2` is alsa-lib 1.2.11.
+- **What MPC calls, from a trace (`poc/alsatrace`, same day).** MPC opens its audio device as `hw:<index>`, playback then capture, each:
+  `hw_params_any`, `set_access RW_INTERLEAVED`, `set_format S32_LE`, **`set_rate 44100` (exact)**, `set_channels_near 32` (Key 61:
+  4 out, 2 in), `set_period_size_near 192`, `set_periods_near 3` (playback) / `2` (capture), `hw_params` (buffers 576 / 384); sw params:
+  start threshold = boundary, stop threshold = buffer, avail_min = period, silence threshold 0. Its audio thread then drops and prepares
+  both streams, writes 3 periods ahead, starts capture then playback, and loops `readi`/`avail`/`writei`. **No `snd_pcm_link`.** It
+  recovers an underrun (-32) with drop/prepare/start, not `snd_pcm_recover`. Choosing the QC in Preferences: MPC closes `hw:1`
+  first, then on `hw:2` access and format succeed and **`set_rate 44100` returns -22** on both streams. That is the only failing call;
+  MPC closes it and reopens `hw:1`. The log appeared only once MPC opened audio, about 30 s after its restart.
+- **Startup errors with the QC plugged in.** The user gets two error dialogs at every MPC start while the QC is connected. The trace
+  shows MPC opening `hw:1` successfully, then about a second later trying `open "hw:1"` again twice (playback and capture) while still
+  holding it: `-16` (EBUSY), logged as `Failed to open ALSA device for capture hw:1` twice. MPC never tried `hw:2` at that start.
+  The audio already running is unaffected. (Later the same day: it happens with no addins and no QC too; see the startup re-open below.)
+- **Which converter fits MPC's sequence** (`poc/alsatrace` `mpc_negotiate`, replaying it on the device): `hw:CARD=mini` fails at the
+  exact rate as MPC does (channels 8..8). `plughw:CARD=mini` offers 1..10000 channels, so `set_channels_near 32` returns **32**, and
+  its capture `hw_params` fails (-22) with MPC's 2-period request: not usable. alsa-lib's plain `type rate` PCM over `hw:mini` at
+  48000 (inline config, `snd_pcm_open_lconf`) keeps 8 channels, accepts the whole sequence (periods round up: 4 playback, buffer 771;
+  3 capture, buffer 768) and streams 44097 frames/s, duplex, 0 xruns. Its converter is the same 16-bit linear one: recorded through
+  `plughw` at 44.1 kHz versus native 48 kHz, the user heard no difference (amp-sim guitar, stereo reverb), but the converted take has
+  only 16-bit resolution and more energy above 10 kHz (10-16 kHz band -65 versus -79 dB of the total, 16-22 kHz -74 versus -115).
+- **The QC as MPC's audio device, through an addin (same day).** A preview addin (mpc-addin-rate-bridge, hooks `snd_pcm_open` only)
+  opens alsa-lib's `type rate` PCM over `hw:<card>` at 48 kHz when MPC opens a USB card whose `stream0` lists no 44100. Installed with
+  the shared addin installer next to skipback and usb-audio. MPC then accepted the QC in Preferences and logged
+  `Audio 44100Hz; 8-in; 8-out; 128sample buffer`; for that device MPC asks for a 128-frame buffer, which the converter runs as 140-frame
+  periods at 48 kHz (buffers 421/420). MPC's output and input meters both moved. To hear it: QC USB audio set to **Multi Out**, and
+  MPC's output sent to **outputs 3/4**; the Key 61's own outputs are silent while the QC is MPC's device. The Key 61's MAIN volume
+  knob works with the QC selected (user, 2026-11-23; an earlier "no effect" report was made before the outputs were set up). A guitar take recorded on an audio track (input 1/2) played back
+  cleanly (user), with no audio errors in MPC's log for the session.
+- **Round-trip latency through that addin** (cable from a QC output into QC input 2, MPC's metronome on outputs 3/4, the dry input
+  recorded on an audio track at 120 BPM, then the saved WAV measured against the beat grid): **736 samples (16.7 ms)** from MPC's output
+  to its recording, identical on all 16 clicks (±0.5 sample) and no drift. MPC stores each take with `sliceStart: 672` in the project
+  JSON (`.xpj` is gzip; the event's `audio.sliceStart`), so it skips 672 samples (15.2 ms) as its own latency compensation, the same
+  value on every take this session, and takes land 64 samples (1.45 ms) late. MPC never records the metronome itself: measuring needs
+  the physical loop.
+- **MPC doesn't keep an external audio device across restarts (same day).** After the QC was selected in Preferences, an MPC restart
+  (00:27) and a power cycle (00:08) both came back on `hw:1` (the Key 61's own audio); MPC never tried `hw:2` at startup.
+  `MPC.settings` holds `<VALUE name="audioSetup"><DEVICESETUP audioOutputDeviceName="" audioInputDeviceName=""/>` and an
+  `AudioDevices` list with only `Internal`, i.e. the default. MPC rewrites `MPC.settings` while running (about a minute after start,
+  and when leaving Preferences): with the QC selected and running (00:34:31) it saved at 00:35:32, `audioSetup` still empty; the QC
+  appears in the file only as a MIDI device ("Quad Cortex mini MIDI 1"). So MPC 3.10.1 does not persist an external audio device. The two startup dialogs ("AUDIO DEVICE ERROR: Failed to open Capture
+  Stream", the EBUSY re-open of `hw:1` above) also appeared with skipback and usb-audio removed and only the rate-converting addin loaded.
+  (Later: it also happens with no addin at all; see below.)
+- **MPC re-applies its saved audio device at every startup by opening before closing (same day, traced with `poc/alsatrace` and a
+  stock start).** About 0.7 s after opening and starting `hw:1`, MPC runs its device-open routine again, twice, without closing the
+  first handles (no card enumeration in between). The outcome depends on `audioSetup` in `MPC.settings`:
+  `Internal` or empty: the extra opens of `hw:1` get EBUSY (-16): the two "AUDIO DEVICE ERROR: Failed to open Capture Stream" dialogs.
+  Reproduced with **no addins at all** (the shared drop-in moved aside, no `LD_PRELOAD` in MPC's environment) and with the QC unplugged:
+  stock MPC behaviour on this unit, 7 of 7 starts. With the QC's ALSA longname saved (`Neural DSP Quad Cortex mini at
+  usb-ff500000.usb-1.1, high speed`, by hand, MPC stopped, backup first): the QC opens (through the rate-converting addin) while `hw:1` is
+  still running, the audio thread starts all four streams, and MPC aborts with `terminate called without an active exception`
+  (`status=6/ABRT`), at every restart (3 of 3) until the backup was restored. Choosing the QC in Preferences works because MPC closes
+  `hw:1` first. Plugging the QC in while MPC runs triggers no re-open. Settings backups show `audioSetup` was `Internal` (with the QC in
+  the `AudioDevices` list) until 22 Nov 17:26 and empty by 22:14, before any addin of ours existed; selecting Internal in Preferences
+  did not bring `Internal` back, and writing it by hand restores it (Preferences shows Internal, not `*`) but not the dialogs. No safe
+  addin fix: making the duplicate open succeed leads into the crashing path.
+
+## 2026-11-24: unsigned `autorun.sh` on MPC OS 3.10.1.12 (Live III, device-tested)
+
+Device: Akai MPC Live III (Gen2), hostname `mpc-live-iii`, MPC OS 3.10.1.12, az0x 5.0.18, kernel 6.18.44. Disposable-by-owner
+FAT32 stick `10C1-8A76` (vfat, mounted `rw,nosuid,nodev,noexec`). Probe script wrote one marker file next to itself and one
+`logger -t AUTORUNTEST` line, nothing else. Journal is volatile on this device (`/var/log/journal` absent): read it before any reboot.
+Run once with YES; every other prompt answered NO or not shown.
+
+**1. Trigger path.** USB-A stick **root** works: `/media/<label>/autorun.sh`. Not yet tested: a named folder, SD card
+(`/media/card`), internal `/nvme` (see "To test").
+
+**2. Prompt.** Never silent. Dialog titled **AUTORUN SCRIPT**, text: *"The drive 10C1-8A76 contains an autorun script. Do you want
+to run it now?"*, buttons YES / NO. NO runs nothing and the dialog does not return on its own. Different wording from the
+"Script detected... Do you want to run it?" string seen in the 3.10.0 binary diff (2026-10-23): that string may belong to the signed
+`.scriptpkg` path, or it changed in 3.10.1; unresolved.
+
+**3. Developer-mode gating.** The Developer Panel setting is read live, not latched:
+- Developer mode OFF, stick inserted: no prompt, no run (control).
+- Developer mode ON at insert: prompt.
+- Developer mode switched ON with the stick already mounted: prompt appears immediately.
+- ON, then OFF, then insert: no prompt (enabling once does not leave the route open). Switching ON again: prompt again.
+Turning Developer mode OFF also stops SSH; the firmware's off handler logged `mount: /etc ... overlay` failing and
+`sshd.service is not active, cannot reload` (firmware's own, not ours; SSH returned normally on re-enable).
+
+**4. Privilege.** Root. Marker and journal: `uid=0 pwd=/ drive=/media/10C1-8A76`.
+
+**5. Signed path unaffected.** Journal on YES, all at the same second:
+```
+az01-launch-MPC: About to run unprotected script: /media/10C1-8A76/autorun.sh
+systemd: Started /bin/sh /media/10C1-8A76/autorun.sh.
+az01-launch-MPC: Running as unit: autorun-sh.service
+AUTORUNTEST: T1-root-devOFF uid=0 pwd=/ drive=/media/10C1-8A76
+autorun-sh.service: Deactivated successfully.   (240 ms)
+```
+So: a plain `autorun.sh` run by `/bin/sh` as a transient `autorun-sh.service` launched by `az01-launch-MPC` ("unprotected script"). No
+`.scriptpkg` and no `az01-signed-fs` in the log. The `noexec` mount does not matter because it is run via `sh`. (Marker is named
+`T1-root-devOFF` because the tag was set before we knew the run would come from the Dev-ON toggle; the run was with Developer mode ON.)
+
+**Differs from earlier assumptions.** The 2026-10-23 entry says 3.10.x removes the autorun root route. True for the salted
+`autorun/autorun.json` + `autorun.check` route, but on 3.10.1.12 an **unsigned `autorun.sh` is accepted, as root, after a YES, while
+Developer mode is ON**. It is not a no-hack route: it needs Developer Panel enabled (where SSH root is already available), and the
+user taps YES. No 2026-11-24 entry was found in the local repo's docs/NOTES.md to compare against.
+
+### How to write an autorun script (3.10.1.12)
+1. Developer mode ON (Preferences > Enhancements > Developer Panel).
+2. Put a plain `autorun.sh` in the **root** of a FAT32/vfat drive. LF line endings, no CRLF. No signing, hash or JSON.
+3. Insert the drive (or toggle Developer mode ON with it already inserted). Tap **YES** on the AUTORUN SCRIPT dialog.
+4. It runs as `/bin/sh /media/<label>/autorun.sh`, root, cwd `/`, as `autorun-sh.service`, so use `$(dirname "$0")` for the drive
+   path (the drive is `noexec`; call helpers with `sh helper.sh`, not `./helper.sh`).
+5. Output: write to files on the drive or use `logger -t TAG ...`; read with `journalctl -t TAG --no-pager`. A long-running job
+   should hand off properly (a transient service ends when the script exits).
+6. Probe template used here:
+```sh
+#!/bin/sh
+TAG="T1-root-devOFF"
+D="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+TS="$(date +%Y%m%d-%H%M%S)"
+echo "$TAG $TS uid=$(id -u) pwd=$(pwd) drive=$D script=$0" > "$D/AUTORUN_MARKER_${TAG}_${TS}.txt"
+logger -t AUTORUNTEST "$TAG uid=$(id -u) pwd=$(pwd) drive=$D"
+exit 0
+```
+
+### To test next
+- Named folder: derive candidate names from strings in the `MPC` binary of `MPC-3.10.1-Gen2-update.img` (it is on the stick), then
+  test one name at a time (e.g. `autorun/autorun.sh`).
+- SD card (`/media/card`): needs a disposable card or owner OK; one script only.
+- Internal `/nvme`: changes the device (one file); owner decision.
+- Insert while Developer mode ON **and** a project with unsaved changes: does YES/NO touch the project? (Not observed to.)
+- Does anything else (the `.scriptpkg` / `az01-signed-fs` path) get offered, and with what wording? One dialog seen so far.
+- Two drives with scripts at once; script that takes long or forks; whether the prompt repeats after NO on reinsert vs. only on toggle.
+- Reconfirm on 3.10.1.x updates; keep 3.10.1 details out of public PRs/commits until Akai launches (see memory `no-public-3101-mentions`).
+
+State left on the stick: `autorun.sh` (T1 tag) and one `AUTORUN_MARKER_T1-root-devOFF_20261124-120908.txt`. Nothing else changed on the device.
+
+## 2026-11-24: MPC Sample 1.4.0.8 (emulator, QEngine, mpc-compat-tests `mpc-sample-140`; not yet checked on a device)
+
+- **Settings moved** to `/data/Settings/MPC Sample/MPC Sample.settings` (1.3.0.12: `/data/Settings/Akai/MPC Sample/...`). The
+  installers' and the desktop app's glob missed it ("MPC.settings not found" on every route); they now look in both places.
+- **VST2 Support switch.** Preferences > Enhancements, the same keys as MPC OS 3.10.1 (`Enhancements.Enabled`,
+  `Enhancements.VST2Support`). With them off MPC never tries to load a plugin in the project; with them on it does.
+- **The card is remounted exec by MPC.** With VST2 Support on, the first time MPC loads a plugin from the SD card it remounts the
+  card without `noexec`. The bind-mount workaround (2026-11-05) is not needed, and a plugin in the project still loads after a reboot.
+- **Where plugins go.** MPC loads the path the project names. A plugin copied to `<card>/VST2 Plugins` was not picked up when MPC
+  started, so the card's `Synths` stays the install target on a Sample; the desktop app no longer treats a Sample's VST2 Support as
+  MPC OS 3.10.1's VST2 mode.
+- MPC's main thread is named `<MPCSample>` (1.3: `MPC Sample`).
+- To check on a device: the remount, and whether 1.4's VST plugins page lists anything from `<card>/VST2 Plugins`.
+
+## 2026-11-24: MPC Sample 1.4.0.8, plugin pages on the device (device, MPC Sample)
+
+- **A pad's Knob FX is two instances.** Putting a plugin on one pad's Knob FX makes two instances; both get
+  effMainsChanged, only one ever gets processReplacing (a per-instance trace, 344 blocks of 128 frames a second at 44.1 kHz,
+  in place, one thread). In the project it is Submix 1's insert (`mixer.submixes[0].mixable.inserts`), and the pad's
+  `audioRoute` is destination 1 (submix), sub-index 0.
+- **The page waits for audio.** With a page opened at effMainsChanged, both instances registered a page under the same
+  name. `wrapper/sample_page.h` now starts a small thread at effMainsChanged that opens the page once the instance has
+  processed a block, so only the instance that plays has one (the idle one's thread exits at effClose). Offline only so
+  far: `tools/test_sample_page.sh` checks it (no page before audio, one after); not yet isolated on the device.
+- **Screen refreshes cost MPC audio.** The panel is SPI; while a draw-handler page refreshed the whole screen at 15 fps, MPC's
+  audio thread ran 252 blocks a second instead of 344, heard as stutter. Refreshing only the rows that changed, in separate
+  bands, kept all 344 while scrolling RACK (mpc-addin-sample-draw-handler 1.1). Keep a page's redraws to what changes.
+- **1.4 presents with DRM atomic commits** (FB_ID and FB_DAMAGE_CLIPS on the primary plane), not page flips: a draw handler
+  older than 1.1 paints nothing on 1.4.
+
+## 2026-11-24: Knob FX knobs in plugin.json (offline)
+
+- Akai's SDK (docs/knob-fx.md, MPC Sample 1.4+) maps a Knob FX's three knobs and the three SHIFT knobs with `knobs` /
+  `shiftKnobs` in `plugin.json`; without them the Sample puts params 0-5 there, labelled `Param 1`-`Param 6`. Releases had
+  neither. `gen_vst.py` now writes `build/knob-fx.json` from vst.json `"knob_fx"`, or from an effect's `"sample_page"` banks,
+  and `release.py` adds it to `plugin.json`; `sdk_release.py` keeps an SDK plugin's own. Not yet checked on a device.
+
+## 2026-11-25: an addin never loaded when another addin's drop-in sorted after ours (Force, MPC OS 3.10.1; device-tested by hand, installer fix offline)
+- Force 3.10.1.12 with a `hwremap.conf` drop-in that sets the whole `LD_PRELOAD` list: the Plugin Manager app installed, MPC restarted, and
+  `/proc/<MPC>/environ` had no `modeslot.so`. systemd applies drop-ins in name order, so `hwremap.conf` (h) is read after
+  `90-mpc-addins.conf` (9) and replaces our list. `/etc` there is the stacked layout of case 18 (a read-only overlay on a writable one), so
+  `unit_with_preload` found `hwremap.conf` but `writable` refused the read-only view, and the installer fell back to the shared drop-in.
+- Fix (`upper_of` in addin-lib.sh): when the file that wins is also in the writable layer, edit that copy (add on install, remove on
+  uninstall) and drop the cached view. Test case 18b. Not run under the device's BusyBox yet. By hand on the Force the same edit loaded the
+  app (`modeslot: installed: Force 3.10.1`) and it survived a reboot.
+- Lesson: editing the upper directory with `sed -i` (new inode) behind a mounted overlay left `/etc` showing the old file; `etc_refresh`
+  (drop_caches) or an in-place write fixes the view, and a reboot always does.
+
+## 2026-11-26: which MIDI reaches a VST2 instrument on the MPC Key 61 (device, Key 61, Gen1, MPC OS 3.10.1)
+
+A silent probe instrument (`midiprobe` in the mpc-vst-ondes port repo: logs every `midi()` call; vst.json `"cc": false,
+"nrpn": false` so the wrapper hands every CC on) on a track, with the keyboard's own controls. Everything arrived on channel 1:
+
+- **Pitch bend (0xE0): real 14-bit.** The pitch wheel swept 0 to 16383 with 94 distinct LSB values in 177 messages, about one
+  every 5.8 ms (about 170 per second), never more than 680 apart. It returns to 8192 (once 8191).
+- **Touch strip:** in a pitch-bend mode it sends the same 14-bit bend as an absolute position: it jumps straight to where the
+  finger lands and snaps back to the centre on release (steps of 8192 seen). In a modulation mode it sends CC 1. Several of its
+  other modes sent nothing to the plugin (not identified one by one).
+- **Mod wheel: CC 1**, 0-127. **Expression pedal: CC 11**, 0-127. **Sustain pedal: CC 64**, 0 / 127.
+- **Aftertouch: channel pressure (0xD0)** 0-127; no poly aftertouch (0xA0) seen.
+- Notes with velocity (1-105 seen in this test).
+
+So a plugin can use bend, mod wheel, expression, sustain and channel pressure as played controls on this keyboard. Not tried:
+other Gen1/Gen2 models, MIDI from an external controller, and what a sequenced track's recorded bend sends.
+
+## 2026-11-27: uninstalling one addin removed the boot-reload unit others needed (Force, 3.10.1, device)
+
+On a Force whose addins are listed in `hwremap.conf`, uninstalling the only addin in `90-mpc-addins.conf` removed
+`mpc-addins-reload.service`, and reinstalling did not write it again (no shared drop-in). Nothing then reloaded systemd after
+boot, so `/etc` overlay drop-ins (addins, connman's restart policy) were not seen. The unit is now kept while any drop-in in
+`/etc` preloads from the addins' folder, and its condition is a non-empty drop-in folder. Tests: case 18b.
+
+## 2026-11-26: five optional wrapper behaviours and a `pthread_once`, from Cadenza's toolchain branch (device: Force, MPC OS 3.9.1; MPC One, MPC OS 3.10.1)
+- Origin: six commits on `Shrekage2024/mpc-vst-plugins` branch `chordseq/open-mpc` over `52c1fb0` (2026-11-13), the toolchain
+  Cadenza 0.28.1 ships with; they apply here without conflict. All five options are off by default, so a port that sets
+  none builds as before. Device evidence below: Cadenza's own test history on a Force, MPC OS 3.9.1
+  ([tested.json](https://github.com/Shrekage2024/cadenza-force/blob/main/tested.json)), and a run of Cadenza built on this
+  branch on an MPC One, MPC OS 3.10.1, 2026-11-26.
+- `ON_NO_UPDATE_PREFIX`, `LIT_UPDATE_ON_TEXT_POLL`: every `audioMasterUpdateDisplay` makes MPC re-list the programs, which restarts
+  its PRESET drawer's slide-in. Cadenza's PLAY page lights a playhead tile each beat and changes readouts at bar lines: the
+  drawer restarted about five times a second and could not be used while playing (Force, Cadenza 0.22.0). With playhead tiles
+  (`"ph_"`) reporting by automate alone and the remaining UpdateDisplays held 100 ms from the first change: one restart in about
+  two bars (Force, Cadenza 0.28.1, 100 frames), and on the MPC One the drawer opens and stays open while playing, restarting
+  at most once a bar.
+- `ECHO_GUARD_POLLED_ONLY`: Cadenza's bar-editor buttons (DONE, CANCEL, LOCK) are `"poll": false` list tiles that never light.
+  The echo guard kept their second and later touches from acting until a poll reset it, and no poll comes (Force, Cadenza
+  0.24.0 before its release fix). With the guard kept to polled tiles, every touch acts (Force; MPC One: LOCK and UNLOCK
+  three times in a row, DONE and CANCEL each time).
+- `OPTION_ANSWER_INDEX`: Cadenza answers every option param with its index, and its MIDI channel options are labelled
+  "1".."16"; since #859 the answer "9" reads as the label "9", index 8, so channels and GATE read back wrong. With a numeric
+  answer taken as the index first, a new instance shows channels 1, 2, 3 and GATE 100 % (Force, Cadenza 0.28.1; MPC One).
+- `g_api` under `pthread_once`: two instances created on two threads at once share one engine table instead of racing on it; no
+  visible effect in a device run.
+- `NO_ENGINE_CHANGED`: leaves out the `mpc_engine_changed` hook, whose weak undefined reference does not link on Apple
+  platforms (Mach-O), for an engine also built for macOS and iOS. Not tested here: no Apple build.
+- Offline: `tools/test_port.sh` PASSED with Cadenza's `vst.json` (all five on; its engine's ALSA port needs the LeakSanitizer
+  suppression Cadenza's own tests use, `leak:alsa_open`) and with `poc/steptest`, `poc/polltest` and `poc/selfset` (all off).
+  `vst3_wrap.c` is unchanged: the options answer MPC's VST2 host.
+- 2026-11-27, after review (offline only): `poc/wrapopts` turns all five on and `tools/host_test.c` checks each; with each
+  option removed in turn, its check fails. Without `ECHO_GUARD_POLLED_ONLY`, one touch in three of an unpolled tile that
+  never lights reaches the engine: the guard drops the others, in any port with such tiles. `ON_NO_UPDATE_PREFIX` must be
+  a C string literal (`"\"ph_\""` in `vst.json`); the build now fails otherwise. The engine table is set under a mutex
+  rather than `pthread_once`, so that a NULL from `mpc_engine()` is asked again at the next `VSTPluginMain`, as before;
+  `poc/wrapopts` checks both.
 
 ## 2026-11-02: Osmium, an 8-voice wavetable/VA synth laid out for 4-knob MPCs (offline only; no device involved)
 

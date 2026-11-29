@@ -21,6 +21,38 @@
 #include <ctype.h>
 #include <pthread.h>
 #include "params.h"
+
+/* Flush-to-zero around rendering. MPC's host sets it on its 32-bit (armv7) products and not on the 64-bit ones, where
+ * denormals in an engine's feedback paths (filters, delays, reverb tails) cost tens of times more per block. Set FZ
+ * (bit 24 of FPCR on aarch64, of FPSCR on armv7) for the audio call and put the host's value back before returning, so
+ * the host's own floating-point state is untouched. Nothing on x86 builds (host tests, desktop). */
+static inline uint64_t ftz_on(void) {
+#if defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    uint64_t on = fpcr | (1u << 24);
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(on));
+    return fpcr;
+#elif defined(__arm__) && defined(__VFP_FP__)
+    uint32_t fpscr;
+    __asm__ __volatile__("vmrs %0, fpscr" : "=r"(fpscr));
+    uint32_t on = fpscr | (1u << 24);
+    __asm__ __volatile__("vmsr fpscr, %0" : : "r"(on));
+    return fpscr;
+#else
+    return 0;
+#endif
+}
+static inline void ftz_restore(uint64_t saved) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(saved));
+#elif defined(__arm__) && defined(__VFP_FP__)
+    uint32_t v = (uint32_t)saved;
+    __asm__ __volatile__("vmsr fpscr, %0" : : "r"(v));
+#else
+    (void)saved;
+#endif
+}
 #ifndef HAS_LFO_BPM
 #define HAS_LFO_BPM 0 /* 1: pass the host tempo to the DSP as "lfo_bpm" */
 #endif
@@ -36,6 +68,33 @@
                                  * meters; value-driven widgets (picture, meter) still move. Text readouts then redraw only on an
                                  * UpdateDisplay from elsewhere (a preset pick): show live numbers as pictures. */
 #endif
+#ifndef ON_NO_UPDATE_PREFIX
+/* A key prefix, e.g. "ph_": a list tile whose key starts with it reports a lit-state change by
+ * audioMasterAutomate only, with no UpdateDisplay. MPC answers every UpdateDisplay by re-listing the programs, which
+ * restarts its PRESET drawer; a playhead that lights a tile each beat would do that each beat. Unset: every lit change
+ * also asks for an UpdateDisplay, as before. */
+#endif
+#ifndef LIT_UPDATE_ON_TEXT_POLL
+#define LIT_UPDATE_ON_TEXT_POLL 0 /* 1: the UpdateDisplay a lit-state, polled-text or display_rev change asks
+                                   * for waits 100 ms from the first such change, so lit tiles, texts and a display_rev that change
+                                   * together (a bar line) cost MPC one UpdateDisplay, though the polls read them at different
+                                   * blocks: each one restarts MPC's PRESET drawer. Not with DISPLAY_REV_THREAD. */
+#endif
+#ifndef ECHO_GUARD_POLLED_ONLY
+#define ECHO_GUARD_POLLED_ONLY 0 /* 1: the list-tile echo guard in set_param_now skips "poll": false params.
+                                  * Only the "<key>_on" poll pushes an echo, and only that poll resets the guard, so an unpolled
+                                  * tile MPC reads back as 0 (one that never lights) sends 1 at every touch and acted on the first
+                                  * one only. Unset: every list tile is guarded, as before. */
+#endif
+#ifndef OPTION_ANSWER_INDEX
+#define OPTION_ANSWER_INDEX 0 /* 1: a fully numeric answer for an option param is the option's index, before
+                               * any label match (as before #859). For an engine that answers every option with its index: with
+                               * labels that are numbers ("1".."16"), the answer "9" would otherwise match the label "9" (index 8). */
+#endif
+#ifndef NO_ENGINE_CHANGED
+#define NO_ENGINE_CHANGED 0 /* 1: no mpc_engine_changed hook (engine.h). Its weak undefined reference does not link
+                             * on Apple platforms (Mach-O), where an engine without the hook is built for macOS and iOS too. */
+#endif
 #ifndef PARAM_TEXT_MAX
 #define PARAM_TEXT_MAX 24 /* value text length handed to the host, NUL included. The VST2 spec says 8, JUCE's buffer is
                            * bigger; ports that show sentences (status lines) raise it via vst.json "defines" */
@@ -47,6 +106,15 @@
 #endif
 #if SAMPLE_ACCURATE && defined(PLUG_EFFECT)
 #error "SAMPLE_ACCURATE is for instruments: an effect has no notes to place"
+#endif
+#ifndef STATE_MAX
+#define STATE_MAX 8192 /* the largest state chunk, bytes, NUL included: what effGetChunk can hand the host and the most effSetChunk
+                        * takes (a bigger one is refused whole). Allocated per instance when it is created. A port with a bigger
+                        * "state" sets it through vst.json "defines"; a project saved with a chunk above 8192 loads in an
+                        * older wrapper build as the default state (docs/PORTING.md) */
+#endif
+#if STATE_MAX < 16
+#error "STATE_MAX must be at least 16"
 #endif
 #ifdef WRAP_TRACE   /* poc/inputprobe: the port provides wrap_trace() and logs every raw host call (kind 0 = setParameter, 1 = getParameter) */
 void wrap_trace(int kind, int idx, float value);
@@ -144,20 +212,35 @@ typedef struct {
     int playing;             /* HAS_TRANSPORT: last transport state sent */
     double ppq;              /* HAS_TRANSPORT: song position at the last block, to spot a jump back */
     volatile char need_update_display;  /* deferred audioMasterUpdateDisplay -- see setParameter() */
+    char lit_pending;        /* LIT_UPDATE_ON_TEXT_POLL: a lit or text change waits for one UpdateDisplay ... */
+    int lit_wait;            /* ... in this many frames: 100 ms after the first, so every cell that changed with it was read */
     float pend0, pend0_from;  /* a host set of parameter 0 not applied yet, and where parameter 0 was before it */
     int has_pend0;            /* (see setParameter) */
     char last_rev[16];       /* HAS_DISPLAY_REV: the "display_rev" last seen */
     float last_norm[NPARAMS];   /* HAS_DISPLAY_REV: value last reported per param (-1 = never) */
+#ifdef DISPLAY_REV_THREAD
+    pthread_t rev_th; volatile int rev_stop; int rev_th_on;   /* the display_rev reporter thread (see rev_scan) */
+#endif
     float open[NPARAMS];     /* popup "open" flags (popup.h): kept here, never sent to the DSP or saved */
-    char chunk[8192];
+    char *chunk;             /* STATE_MAX bytes, allocated with the instance (never on the audio thread) */
     pthread_mutex_t lock;    /* one engine call at a time: see eng_set() */
     int nrpn;                /* HAS_NRPN: the parameter CC 99/98 selected (-1: none), its coarse value from CC 6 */
     int nrpn_msb;
-    int absolute_set;        /* cc_set() in progress: a MIDI CC/NRPN value is absolute, so nudge_gain doesn't multiply it */
     volatile char cc_changed[NPARAMS];   /* set from MIDI CC/NRPN, reported to the host at most every 1024 frames */
     int cc_report;           /* frames until CC-driven changes are reported again */
     int update_wait;         /* frames until another audioMasterUpdateDisplay may be sent (see housekeeping) */
     int program;             /* NPRESETS: the preset last picked (not in the engine's state; 0 after a reload) */
+    void *spage;             /* SAMPLE_PAGE: the page on the MPC Sample's screen (sample_page.h), or NULL */
+    int audio_seen;          /* __atomic: run_block has run once (the page opens only then: sample_page.h) */
+#ifdef SAMPLE_PAGE
+    /* The page runs on the draw handler's threads; what it changes is posted here and applied at the start of the next
+     * block (page_apply), on the thread that already applies MIDI CCs and the held parameter 0, so the host-side
+     * state cc_set and set_program touch (last_pos, qacc, press_ms, holdFrames ...) is never written from the page. */
+    float page_val[NPARAMS];
+    int page_has[NPARAMS];
+    int page_any;
+    int page_prog;           /* a preset the page's dial picked, -1: none */
+#endif
 #if SAMPLE_ACCURATE
     struct { int32_t frame; uint8_t msg[3]; } evq[WRAP_EVQ];   /* this block's MIDI, sorted by frame (see queue_midi) */
     int nev;
@@ -202,20 +285,40 @@ static void norm_to_str(const param_t *p, float n, char *buf, int len) {
 static float str_to_norm(const param_t *p, const char *s) {
     if (p->nopts) {
         int idx = -1;
-        if (isdigit((unsigned char)s[0])) idx = atoi(s);
-        else
-            for (int i = 0; i < p->nopts; i++)
-                if (!strcasecmp(s, p->opts[i])) idx = i;
+        if (OPTION_ANSWER_INDEX) {
+            char *end = NULL;
+            const long v = strtol(s, &end, 10);
+            if (end && end != s && *end == 0) idx = (int)v;
+        }
+        /* An exact label match comes first, even when the label starts with a digit: option
+         * lists like {"1/32","1/16","1/8"} or {"201","202"} used to be parsed as numbers
+         * (atoi("1/16") == 1), so the host read back the wrong option and the control snapped
+         * back (mpc-vst-tape-echo, device 2026-10-31). Only a fully numeric answer is taken as
+         * the engine's own index. */
+        for (int i = 0; i < p->nopts && idx < 0; i++)
+            if (!strcasecmp(s, p->opts[i])) idx = i;
+        if (idx < 0) {
+            char *end = NULL;
+            const long v = strtol(s, &end, 10);
+            if (end && end != s && *end == 0) idx = (int)v;
+        }
         if (idx < 0) idx = 0;
+        if (idx >= p->nopts) idx = p->nopts - 1;   /* a numeric answer can be past the list */
         return p->nopts > 1 ? (float)idx / (p->nopts - 1) : 0;
     }
     return p->max > p->min ? clamp01((float)((atof(s) - p->min) / (p->max - p->min))) : 0;
 }
 
+/* cc_set() in progress on this thread: a MIDI CC/NRPN value is absolute, so nudge_gain doesn't multiply it. Per thread, so
+ * a host write on another thread at the same moment is still treated as a host write. */
+static __thread int absolute_set;
+
 static float get_norm(wrap_t *w, int i) {
     char buf[64];
     if (i < 0 || i >= NPARAMS) return 0;
-    if (i == 0 && __atomic_load_n(&w->has_pend0, __ATOMIC_ACQUIRE)) return w->pend0;   /* set, not applied yet */
+    if (i == 0 && __atomic_load_n(&w->has_pend0, __ATOMIC_ACQUIRE)) {   /* set, not applied yet */
+        float v; __atomic_load(&w->pend0, &v, __ATOMIC_RELAXED); return v;
+    }
     if (popup_is(i)) return w->open[i];
     if (PARAMS[i].string_display) {
         /* a text param's value is not its text: a DSP may expose "<key>_on" (list-tile selection) */
@@ -297,7 +400,7 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
         w->need_update_display = 1;
         return;
     }
-    if (p->nudge_gain > 1 && p->nopts <= 1 && p->max > p->min && !w->absolute_set) {
+    if (p->nudge_gain > 1 && p->nopts <= 1 && p->max > p->min && !absolute_set) {
         /* "nudge_gain": a small move (data wheel click, Q-Link event) is multiplied; a bigger one is a drag or a jump */
         const float cur = get_norm(w, i), d = n - cur;
         if (d != 0 && fabsf(d) < 0.02f) n = clamp01(cur + d * p->nudge_gain);
@@ -357,7 +460,7 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
      * setParameter from inside that. Feeding the echo back into the engine re-selects the
      * row that just turned off. A real tap already moved the host Toggle Switch; remember
      * that value so the next poll only corrects the previous row. */
-    if (p->string_display && w->last_on[i] >= 0) {
+    if (p->string_display && !(ECHO_GUARD_POLLED_ONLY && p->no_poll) && w->last_on[i] >= 0) {
         int on = n > 0.5f ? 1 : 0;
         if (w->last_on[i] == on + 1) return;
         w->last_on[i] = (signed char)(on + 1);
@@ -382,14 +485,17 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
 static void flush_pend0(AEffect *e) {
     wrap_t *w = e->object;
     if (!__atomic_exchange_n(&w->has_pend0, 0, __ATOMIC_ACQ_REL)) return;
-    if (fabsf(w->pend0 - w->pend0_from) > 1e-6f) set_param_now(e, 0, w->pend0);
+    float to, from;   /* atomic: the host's thread may be setting a new pair while the audio thread flushes */
+    __atomic_load(&w->pend0, &to, __ATOMIC_RELAXED);
+    __atomic_load(&w->pend0_from, &from, __ATOMIC_RELAXED);
+    if (fabsf(to - from) > 1e-6f) set_param_now(e, 0, to);
 }
 
 static void setParameter(AEffect *e, int32_t i, float n) {
     wrap_t *w = e->object;
     if (i == 0 && NPARAMS > 0) {
-        if (!__atomic_load_n(&w->has_pend0, __ATOMIC_ACQUIRE)) w->pend0_from = get_norm(w, 0);
-        w->pend0 = n;
+        if (!__atomic_load_n(&w->has_pend0, __ATOMIC_ACQUIRE)) { float f = get_norm(w, 0); __atomic_store(&w->pend0_from, &f, __ATOMIC_RELAXED); }
+        __atomic_store(&w->pend0, &n, __ATOMIC_RELAXED);
         __atomic_store_n(&w->has_pend0, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -491,6 +597,41 @@ static void render_events(wrap_t *w, float **out, int32_t n, int accumulate) {
 }
 #endif
 
+static void lit_hold(wrap_t *w) {   /* LIT_UPDATE_ON_TEXT_POLL (not with DISPLAY_REV_THREAD: not atomic) */
+    if (!w->lit_pending) { w->lit_pending = 1; w->lit_wait = 4410; }   /* 100 ms at the contract's 44100 Hz, as the polls count */
+}
+
+/* HAS_DISPLAY_REV: when the engine's "display_rev" moved, report every param whose value changed, so the host moves controls
+ * and re-evaluates IndexedEnabling (when= panels), not only text. Each report is an audioMasterAutomate, which MPC handles
+ * synchronously and which can wait on its UI thread: a plugin whose display_rev moves all the time (meters) stalled MPC's
+ * audio workers ~20 ms every few seconds from the audio thread (measured on a Live III). DISPLAY_REV_THREAD
+ * runs this on a normal-priority thread of the wrapper's own instead (rev_thread), every 100 ms. */
+static void rev_scan(wrap_t *w) {
+    char rev[16];
+    if (eng_get(w, "display_rev", rev, sizeof rev) > 0 && strcmp(rev, w->last_rev)) {
+        snprintf(w->last_rev, sizeof w->last_rev, "%s", rev);
+        if (!DISPLAY_REV_NO_UPDATE) { if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1; }
+        for (int i = 0; i < NPARAMS; i++) {
+            if (PARAMS[i].momentary || popup_is(i) || PARAMS[i].string_display) continue;
+            float v = get_norm(w, i);
+            if (fabsf(v - w->last_norm[i]) > 1e-4f) { w->last_norm[i] = v; w->master(&w->fx, audioMasterAutomate, i, 0, 0, v); }
+        }
+    }
+}
+#ifdef DISPLAY_REV_THREAD
+#include <time.h>
+static void *rev_thread(void *arg) {
+    wrap_t *w = arg;
+    pthread_setname_np(pthread_self(), "vst-rev");
+    while (!w->rev_stop) {
+        struct timespec ts = {0, 100000000};
+        nanosleep(&ts, NULL);
+        if (!w->rev_stop) rev_scan(w);
+    }
+    return NULL;
+}
+#endif
+
 static void housekeeping(AEffect *e, int32_t n) {
     wrap_t *w = e->object;
     if (HAS_LFO_BPM || HAS_TRANSPORT || HAS_SONG_POS) update_tempo(w, n);
@@ -535,7 +676,10 @@ static void housekeeping(AEffect *e, int32_t n) {
                 if (w->last_on[i] != on + 1) {
                     w->last_on[i] = (signed char)(on + 1);
                     w->master(&w->fx, audioMasterAutomate, i, 0, 0, (float)on);
-                    w->need_update_display = 1;
+#ifdef ON_NO_UPDATE_PREFIX   /* "" ON_NO_UPDATE_PREFIX: a string literal or no build (vst.json: "\"ph_\"") */
+                    if (strncmp(PARAMS[i].key, "" ON_NO_UPDATE_PREFIX, sizeof "" ON_NO_UPDATE_PREFIX - 1))
+#endif
+                    { if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1; }
                 }
             } else {
                 w->last_on[i] = -1;
@@ -551,26 +695,21 @@ static void housekeeping(AEffect *e, int32_t n) {
                 for (const char *c = b2; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u;
                 if (h != w->last_text[i]) {
                     w->last_text[i] = h;
-                    w->need_update_display = 1;
+                    if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1;
                 }
             }
         }
     }
-    if (HAS_DISPLAY_REV && poll_rev) {
-        char rev[16];
-        if (eng_get(w, "display_rev", rev, sizeof rev) > 0 && strcmp(rev, w->last_rev)) {
-            snprintf(w->last_rev, sizeof w->last_rev, "%s", rev);
-            if (!DISPLAY_REV_NO_UPDATE) w->need_update_display = 1;
-            /* report what the engine changed by itself, so the host moves controls and re-evaluates
-             * IndexedEnabling (when= panels), not only text */
-            for (int i = 0; i < NPARAMS; i++) {
-                if (PARAMS[i].momentary || popup_is(i) || PARAMS[i].string_display) continue;
-                float v = get_norm(w, i);
-                if (fabsf(v - w->last_norm[i]) > 1e-4f) { w->last_norm[i] = v; w->master(&w->fx, audioMasterAutomate, i, 0, 0, v); }
-            }
-        }
-    }
+    /* LIT_UPDATE_ON_TEXT_POLL: lit and text changes ask for one UpdateDisplay together, 100 ms after the first of them: the
+     * text poll is spread over the blocks, so cells that changed at the same moment are read up to 100 ms apart */
+    if (LIT_UPDATE_ON_TEXT_POLL && w->lit_pending && (w->lit_wait -= n) <= 0) { w->lit_pending = 0; w->need_update_display = 1; }
+#ifndef DISPLAY_REV_THREAD
+    if (HAS_DISPLAY_REV && poll_rev) rev_scan(w);
+#else
+    (void)poll_rev;
+#endif
     /* parameters the engine changed by itself (engine.h mpc_engine_changed): reported as a CC's are, just below */
+#if !NO_ENGINE_CHANGED
     if (mpc_engine_changed) {
         char key[64];
         pthread_mutex_lock(&w->lock);
@@ -584,6 +723,7 @@ static void housekeeping(AEffect *e, int32_t n) {
                 }
         pthread_mutex_unlock(&w->lock);
     }
+#endif
     if ((w->cc_report -= n) <= 0) {
         w->cc_report = 1024;
         for (int i = 0; i < NPARAMS; i++)
@@ -599,6 +739,10 @@ static void housekeeping(AEffect *e, int32_t n) {
     }
 }
 
+#ifdef SAMPLE_PAGE
+static void page_apply(wrap_t *w);   /* sample_page.h */
+#endif
+
 #ifdef PLUG_EFFECT
 static int16_t f2s(float f) { f *= 32768.0f; return f >= 32767.0f ? 32767 : f <= -32768.0f ? -32768 : (int16_t)lrintf(f); }
 
@@ -606,7 +750,12 @@ static int16_t f2s(float f) { f *= 32768.0f; return f >= 32767.0f ? 32767 : f <=
  * any other block size is collected and processed one block late. */
 static void run_block(AEffect *e, float **in, float **out, int32_t n, int accumulate) {
     wrap_t *w = e->object;
+    uint64_t fpsave = ftz_on();   /* host FP state restored at the end */
     flush_pend0(e);   /* parameter 0, set since the last block (setParameter) */
+#ifdef SAMPLE_PAGE
+    page_apply(w);    /* knob, dial and preset changes from the page on the MPC Sample's screen */
+    if (!w->audio_seen) __atomic_store_n(&w->audio_seen, 1, __ATOMIC_RELEASE);
+#endif
     housekeeping(e, n);
     /* A conforming host passes real input to an effect, but a plugin scanner (and the device's own load
      * probe) may call processReplacing with in == NULL; treat a missing input channel as silence. */
@@ -632,19 +781,26 @@ static void run_block(AEffect *e, float **in, float **out, int32_t n, int accumu
         if (++w->inpos == DSP_BLOCK) { eng_process(w, w->inb, w->block, DSP_BLOCK); w->pos = 0; w->inpos = 0; }
         i++;
     }
+    ftz_restore(fpsave);
 }
 static void processReplacing(AEffect *e, float **in, float **out, int32_t n) { run_block(e, in, out, n, 0); }
 static void process(AEffect *e, float **in, float **out, int32_t n) { run_block(e, in, out, n, 1); }
 #else
 static void run_block(AEffect *e, float **out, int32_t n, int accumulate) {
     wrap_t *w = e->object;
+    uint64_t fpsave = ftz_on();   /* host FP state restored at the end */
     flush_pend0(e);   /* parameter 0, set since the last block (setParameter) */
+#ifdef SAMPLE_PAGE
+    page_apply(w);    /* knob, dial and preset changes from the page on the MPC Sample's screen */
+    if (!w->audio_seen) __atomic_store_n(&w->audio_seen, 1, __ATOMIC_RELEASE);
+#endif
     housekeeping(e, n);
 #if SAMPLE_ACCURATE
     render_events(w, out, n, accumulate);
 #else
     render_frames(w, out, n, accumulate);
 #endif
+    ftz_restore(fpsave);
 }
 
 static void processReplacing(AEffect *e, float **in, float **out, int32_t n) { (void)in; run_block(e, out, n, 0); }
@@ -655,14 +811,19 @@ static void process(AEffect *e, float **in, float **out, int32_t n) { (void)in; 
  * first page's Q-Links, NRPN n sets parameter n. Set as a touch would (an option list rounds to the nearest option);
  * the host hears about it from housekeeping(), at most every 1024 frames per control, so the screen follows without a
  * flood. Returns 1 when the message was used here (it then doesn't go to the engine). */
+/* an absolute value as cc_set applies it: an option list or a whole-number range rounds to the nearest step */
+static float cc_round(const param_t *p, float n) {
+    if (p->nopts > 1) return roundf(clamp01(n) * (p->nopts - 1)) / (p->nopts - 1);
+    if (p->int_display && p->max > p->min) return roundf(clamp01(n) * (p->max - p->min)) / (p->max - p->min);
+    return n;
+}
+
 static void cc_set(wrap_t *w, int i, float n) {
     if (i < 0 || i >= NPARAMS || popup_is(i)) return;
-    const param_t *p = &PARAMS[i];
-    if (p->nopts > 1) n = roundf(clamp01(n) * (p->nopts - 1)) / (p->nopts - 1);
-    else if (p->int_display && p->max > p->min) n = roundf(clamp01(n) * (p->max - p->min)) / (p->max - p->min);
-    w->absolute_set = 1;     /* NRPN's fine byte (CC 38) lands a tiny step from the coarse one (CC 6): not a wheel click */
+    n = cc_round(&PARAMS[i], n);
+    absolute_set = 1;     /* NRPN's fine byte (CC 38) lands a tiny step from the coarse one (CC 6): not a wheel click */
     setParameter(&w->fx, i, n);
-    w->absolute_set = 0;
+    absolute_set = 0;
     w->cc_changed[i] = 1;
 }
 
@@ -684,8 +845,12 @@ static int midi_control(wrap_t *w, const uint8_t *m) {
 }
 
 static void copy_str(void *dst, const char *src, size_t max) {
-    strncpy(dst, src, max - 1);
-    ((char *)dst)[max - 1] = 0;
+    /* strncpy() reads whole words, so ASan reports a global-buffer-overflow when the
+     * source is a short option literal ("H2"). Bounded by the source length instead. */
+    size_t n = strlen(src);
+    if (n > max - 1) n = max - 1;
+    memcpy(dst, src, n);
+    ((char *)dst)[n] = 0;
 }
 
 /* ---- VST programs: MPC's PRESET menu lists them by name and loads one with effSetProgram (docs/NOTES.md) ----
@@ -747,6 +912,40 @@ static void program_name(wrap_t *w, int idx, char *out) {
 #endif
 }
 
+/* A parameter's name and value as the host shows them (effGetParamName / effGetParamDisplay, and the MPC Sample page). */
+static void param_name_text(wrap_t *w, int idx, char *out, int n) {
+    char buf[64], k2[96];
+    out[0] = 0;
+    if (idx < 0 || idx >= NPARAMS) return;
+    /* "dynamic_name" params: the DSP may rename them (e.g. a drum machine's per-machine knob
+     * labels); MPC re-reads names on audioMasterUpdateDisplay (docs/NOTES.md). */
+    snprintf(k2, sizeof k2, "%s_name", PARAMS[idx].key);
+    if (PARAMS[idx].dynamic_name && eng_get(w, k2, buf, sizeof buf) > 0) copy_str(out, buf, n);
+    else copy_str(out, PARAMS[idx].name, n);
+}
+
+static void param_value_text(wrap_t *w, int idx, char *out, int n) {
+    char buf[PARAM_TEXT_MAX > 64 ? PARAM_TEXT_MAX : 64];
+    out[0] = 0;
+    if (idx < 0 || idx >= NPARAMS) return;
+    const param_t *pp = &PARAMS[idx];
+    char k2[96];
+    snprintf(k2, sizeof k2, "%s_display", pp->key);
+    if (pp->dynamic_display && eng_get(w, k2, buf, sizeof buf) > 0) {
+        copy_str(out, buf, n);   /* text the DSP composes (e.g. a destination's own name) */
+    } else if (pp->nopts) {
+        int k = (int)lroundf(get_norm(w, idx) * (pp->nopts - 1));
+        copy_str(out, pp->opts[k], n);
+    } else if (eng_get(w, pp->key, buf, sizeof buf) > 0) {
+        if (pp->string_display) copy_str(out, buf, n);   /* real text (a name, a status), not a number */
+        else snprintf(out, n < 24 ? n : 24, "%.*f", (pp->int_display || fabs(pp->max - pp->min) > 20) ? 0 : 1, atof(buf));
+    }
+}
+
+#ifdef SAMPLE_PAGE
+#include "sample_page.h"
+#endif
+
 /* Vendor opcode answered only by the framework's own bench (tools/bench.c): 1 when parameter idx is a
  * one-shot trigger ("momentary": true), 0 otherwise. MPC never sends it, and a plugin built before
  * this existed returns 0 from the default branch, which the bench reads as "no triggers known". */
@@ -760,8 +959,15 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
     case EFF_MPC_IS_MOMENTARY:
         return (idx >= 0 && idx < NPARAMS && PARAMS[idx].momentary) ? 1 : 0;
     case effClose:
+#ifdef SAMPLE_PAGE
+        sample_page_close(w->spage);   /* first: its thread reads the engine */
+#endif
+#ifdef DISPLAY_REV_THREAD
+        if (w->rev_th_on) { w->rev_stop = 1; pthread_join(w->rev_th, NULL); }
+#endif
         g_api->destroy(w->dsp);
         pthread_mutex_destroy(&w->lock);
+        free(w->chunk);
         free(w);
         return 1;
 #ifdef PLUG_EFFECT
@@ -774,39 +980,29 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
     case effGetVendorString: copy_str(p, PLUG_VENDOR, 32); return 1;
     case effGetVendorVersion: return PLUG_VERSION;
     case effGetVstVersion: return 2400;
-    case effCanBeAutomated: return idx >= 0 && idx < NPARAMS;
+    /* MPC asks once per param at load and caches it: only a yes can be automated or get a lane (params.json "automatable": false) */
+    case effCanBeAutomated: return idx >= 0 && idx < NPARAMS && PARAMS[idx].automatable;
     case effGetParamName:
-        if (idx >= 0 && idx < NPARAMS) {
-            char buf[64], k2[96];
-            /* "dynamic_name" params: the DSP may rename them (e.g. a drum machine's per-machine knob
-             * labels); MPC re-reads names on audioMasterUpdateDisplay (docs/NOTES.md). */
-            snprintf(k2, sizeof k2, "%s_name", PARAMS[idx].key);
-            if (PARAMS[idx].dynamic_name && eng_get(w, k2, buf, sizeof buf) > 0) copy_str(p, buf, 32);
-            else copy_str(p, PARAMS[idx].name, 32);
-        }
+        if (idx >= 0 && idx < NPARAMS) param_name_text(w, idx, p, 32);
         return 1;
     case effGetParamLabel:
         if (idx >= 0 && idx < NPARAMS) copy_str(p, PARAMS[idx].unit, 8);
         return 1;
-    case effGetParamDisplay: {
-        char buf[PARAM_TEXT_MAX > 64 ? PARAM_TEXT_MAX : 64];
+    case effGetParamDisplay:
         if (idx < 0 || idx >= NPARAMS) return 0;
         if (idx == 0) flush_pend0(e);
-        const param_t *pp = &PARAMS[idx];
-        char k2[96];
-        snprintf(k2, sizeof k2, "%s_display", pp->key);
-        if (pp->dynamic_display && eng_get(w, k2, buf, sizeof buf) > 0) {
-            copy_str(p, buf, PARAM_TEXT_MAX);   /* text the DSP composes (e.g. a destination's own name) */
-        } else if (pp->nopts) {
-            int k = (int)lroundf(get_norm(w, idx) * (pp->nopts - 1));
-            copy_str(p, pp->opts[k], PARAM_TEXT_MAX);
-        } else if (eng_get(w, pp->key, buf, sizeof buf) > 0) {
-            if (pp->string_display) copy_str(p, buf, PARAM_TEXT_MAX);   /* real text (a name, a status), not a number */
-            else snprintf(p, 24, "%.*f", (pp->int_display || fabs(pp->max - pp->min) > 20) ? 0 : 1, atof(buf));
-        }
+        param_value_text(w, idx, p, PARAM_TEXT_MAX);
         return 1;
-    }
+#ifdef SAMPLE_PAGE
+    case effMainsChanged:
+        /* The page's wait starts when the host first gets the instance ready to play, not at creation (a scan or probe
+         * instance MPC makes and drops), and the page itself opens on the first audio block (sample_page.h). */
+        if (v && !w->spage) w->spage = sample_page_open(w);
+        return 1;
+    case effSetSampleRate: case effSetBlockSize: return 1;
+#else
     case effSetSampleRate: case effSetBlockSize: case effMainsChanged: return 1;
+#endif
     case effProcessEvents: {
         VstEvents *ev = p;
 #if SAMPLE_ACCURATE
@@ -833,13 +1029,14 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
                 !strcmp(p, "receiveVstTimeInfo")) ? 1 : -1;
     case effGetChunk: {
         flush_pend0(e);
-        int len = eng_get(w, "state", w->chunk, sizeof w->chunk);
+        int len = eng_get(w, "state", w->chunk, STATE_MAX);
         if (len <= 0) return 0;
+        w->chunk[STATE_MAX - 1] = 0;   /* an engine that filled the buffer without a NUL */
         *(void **)p = w->chunk;
         return (intptr_t)strlen(w->chunk) + 1;
     }
     case effSetChunk: {
-        if (v <= 0 || (size_t)v > sizeof w->chunk) return 0;
+        if (v <= 0 || (uintmax_t)v > STATE_MAX) return 0;
         memcpy(w->chunk, p, v);
         w->chunk[v - 1] = 0;
         __atomic_store_n(&w->has_pend0, 0, __ATOMIC_RELEASE);   /* a restore sets parameter 0 too */
@@ -850,8 +1047,14 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
     }
 }
 
+static pthread_mutex_t g_api_lock = PTHREAD_MUTEX_INITIALIZER;
+
 __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallback master) {
+    /* One engine table, also when two instances are created on two threads at once; a NULL from mpc_engine() is asked
+     * again at the next call, as before the lock */
+    pthread_mutex_lock(&g_api_lock);
     if (!g_api) g_api = mpc_engine();
+    pthread_mutex_unlock(&g_api_lock);
     if (!g_api) return NULL;
 #ifdef PLUG_EFFECT
     if (!g_api->process) return NULL;   /* an effect port must provide process() */
@@ -861,6 +1064,8 @@ __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallbac
 #endif
     wrap_t *w = calloc(1, sizeof *w);
     if (!w) return NULL;
+    w->chunk = calloc(1, STATE_MAX);
+    if (!w->chunk) { free(w); return NULL; }
     pthread_mutexattr_t ma;
     pthread_mutexattr_init(&ma);
     pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
@@ -876,7 +1081,7 @@ __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallbac
 #else
     w->dsp = g_api->create(MODULE_DIR);
 #endif
-    if (!w->dsp) { pthread_mutex_destroy(&w->lock); free(w); return NULL; }
+    if (!w->dsp) { pthread_mutex_destroy(&w->lock); free(w->chunk); free(w); return NULL; }
     for (int i = 0; i < NPARAMS; i++)
         if (PARAMS[i].string_display && !PARAMS[i].no_poll) w->poll_list[w->npoll++] = (short)i;
     w->n_on = w->npoll;
@@ -884,6 +1089,17 @@ __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallbac
     w->pos = DSP_BLOCK;
     for (int i = 0; i < NPARAMS; i++) w->last_pos[i] = w->last_norm[i] = -1;
     w->nrpn = -1;
+#ifdef DISPLAY_REV_THREAD
+    {   /* a normal-priority thread whatever the creating thread is (explicit, not inherited) */
+        pthread_attr_t ta; struct sched_param sp = {0};
+        pthread_attr_init(&ta);
+        pthread_attr_setinheritsched(&ta, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&ta, SCHED_OTHER);
+        pthread_attr_setschedparam(&ta, &sp);
+        w->rev_th_on = pthread_create(&w->rev_th, &ta, rev_thread, w) == 0;
+        pthread_attr_destroy(&ta);
+    }
+#endif
     AEffect *e = &w->fx;
     e->magic = 0x56737450; /* 'VstP' */
     e->dispatcher = dispatcher;
@@ -905,5 +1121,8 @@ __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallbac
     e->uniqueID = PLUG_UID;
     e->version = PLUG_VERSION;
     e->object = w;
+#ifdef SAMPLE_PAGE
+    w->page_prog = -1;   /* the page itself opens at effMainsChanged, only on an MPC Sample with mpc-addin-sample-draw-handler */
+#endif
     return e;
 }

@@ -64,6 +64,12 @@ A plugin install is additive (files plus one settings entry). A patch rewrites A
 - `url` is pinned to a commit (never a branch), `https` only, and `sha256` is re-checked after download, as the catalog zips are. The sha256 above is the
   current script; it changes with every rebuild, so the manifest entry is updated in the same commit that rebuilds the script.
 - `supports` is advisory text for the page; the script's own checksum gate is what actually refuses.
+- `also_installs` (optional, 2026-11-15): `{"<arch>": ["<patch id>", ...]}`, patches that go on together with this one on that CPU. The
+  Plugin Manager names them in its APPLY warning, checks each and installs or updates it first (while MPC still runs), and stops if one
+  fails. Each must be another listed patch for that CPU, reversible, with `restarts_mpc: false`, and without its own `also_installs`
+  (`patch_check.py` enforces it). UNDO of the main patch leaves them. Example: `drum-pad-layout` has `{"aarch64": ["addin-restore"]}`,
+  because on Gen2 the 16-pad patch lives in a `/run` drop-in and Addin Restore brings it back after a reboot. The desktop app ignores
+  the key so far.
 - `modifies`, `backup`, `restarts_mpc`, `reversible` are shown before anything runs and must be true statements (a test per patch checks `uninstall`).
 - A `tools/patch_check.py` validates the file (schema, https, 40-hex commit in the URL, sha256 matches the downloaded or local script, every field present) and
   runs in CI next to `catalog_check.py`.
@@ -136,3 +142,8 @@ checks that (1) a wrong sha256 is refused before anything is copied, (2) `status
 - The device is shared with the owner's live setup: every device step in this work was run by the owner, with the project saved, from commands we wrote. Keep it that way.
 
 **To resume.** Read this file, NOTES 2026-10-03 and 2026-10-04, `tools/mpc_patch/README.md`, then run `go test -race ./...` in `tools/desktop`, `python3 tools/test_patches.py`, `python3 tools/patch_check.py` and `python3 tools/desktop/ui_test/ui_patches.py` (needs Playwright and a Chromium) to see the baseline.
+`test_patches.py` runs the drum-pad script with BusyBox's applets first on PATH when `busybox` is installed (`busybox-static`), as the device
+runs it; with only uutils' `dd` (Ubuntu 25.10 and later, `ubuntu-latest` since 2026-11-22) its `dd 1<>file` truncates the file, so those
+tests are skipped without BusyBox (NOTES 2026-11-22, issue #1085).
+
+**Retired (2026-11-08).** The drive exec patch is no longer in `catalog/patches.json`: Auto exec replaces it. Its source stays in `tools/mpc_patch/drive_exec` (and its tests) so an install made earlier can still be removed by hand with `sh drive-exec-patch.sh uninstall`.

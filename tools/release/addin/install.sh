@@ -46,6 +46,7 @@ echo "Installing $ADDIN_NAME${ADDIN_VERSION:+ $ADDIN_VERSION}:"
 echo "  $DIR/"
 if edits_in_place "$SVC" "$UNIT"; then echo "  LD_PRELOAD in $UNIT gains $ADDIN_SO (a backup is kept)"
 else echo "  $(ours "$SVC") sets LD_PRELOAD: ${UNIT:+the list from $UNIT, then }the addins"; fi
+if launcher_sets_preload; then echo "  $LAUNCHER sets LD_PRELOAD itself (Hakai): its list gains $ADDIN_SO too (a backup is kept)"; fi
 if [ $RESTART = 1 ]; then echo "  then MPC restarts: save your project first"; fi
 if [ $YES = 0 ]; then
     printf "Continue? [y/N] "; read -r ok
@@ -54,7 +55,11 @@ fi
 
 mkdir -p "$DIR"
 for f in "$ADDIN_SO" $ADDIN_FILES; do   # staged, then renamed: a running MPC keeps the old file mapped
-    cp "$f" "$DIR/$f.new" && chmod 644 "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
+    cp "$f" "$DIR/$f.new"
+    # executable by content too: a copy through a FAT or exFAT card or stick (no file modes) loses the bit
+    case "$(dd if="$f" bs=4 count=1 2>/dev/null | tr -d '\000\177')" in ELF*|'#!'*) x=1 ;; *) x=0 ;; esac
+    if [ -x "$f" ] || [ $x = 1 ]; then chmod 755 "$DIR/$f.new"; else chmod 644 "$DIR/$f.new"; fi
+    mv "$DIR/$f.new" "$DIR/$f"
 done
 for f in $ADDIN_CONF; do [ -f "$DIR/$f" ] || { cp "$f" "$DIR/$f"; ask_bind "$DIR/$f"; }; done
 if [ "$(cd "$DIR" && pwd)" != "$(pwd)" ]; then   # not when reinstalling from the folder itself
@@ -62,6 +67,7 @@ if [ "$(cd "$DIR" && pwd)" != "$(pwd)" ]; then   # not when reinstalling from th
 fi
 preload_add "$SVC" "$UNIT" "$SO"
 boot_reload_add "$SVC"
+launcher_add "$SO"
 mockba_hook_add "$SO"
 svc daemon-reload
 sync

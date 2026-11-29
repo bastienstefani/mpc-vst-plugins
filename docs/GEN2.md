@@ -4,6 +4,11 @@ Gen2 MPC devices (MPC Live III and kin, RK3588) run a 64-bit userland: `/usr/bin
 `/usr/lib/ld-linux-aarch64.so.1` and there are no 32-bit libraries, so Gen1's armv7 `.so` files cannot load
 (analysed 2026-10-06 from the 3.9.1 Gen2 update image, offline; see `docs/FIRMWARE_BUILDER.md`). A plugin needs a second, aarch64 build.
 
+**Hardware map (from inMusic's published device trees, 2026-11-08, offline; `docs/AZ0X_SOURCE.md`):** Live III = ACVG and XL = ACVC
+(full RK3588; the Live III has PCIe/NVMe, a battery gauge and `inmusic,nvme-fitted`), One G2 = ACVA3 and Key 37 G2 = ACVR2 (RK3588S).
+All run a PREEMPT_RT kernel with the `performance` governor. The MPC Sample (RK3566, AC50) is a separate aarch64 board:
+`docs/MPC_SAMPLE.md`.
+
 **Status (2026-10-11): two Gen2 device confirmations, pilot phase done.** Crate Digger 1.1.9 and Profit-08 0.1.1's aarch64 builds
 both installed on a real MPC Live III (MPC OS 3.9.1, the official user-facing version; the "5.0.18 (scarthgap)" read on the
 device is the underlying az01/buildroot base, not the MPC OS version), registered, showed up in MPC's plugin browser and ran (Crate Digger's skin
@@ -50,6 +55,11 @@ strings and the salt bytes are gone from 3.10.0's `MPC` binary, replaced by a `*
 A device already updated to 3.10+ has no documented root route from this project, but Eurikon's plugin manager stick works there (confirmed on a Live III running stock 3.10, 2026-10-29, device: it opened on insertion because the helper, `Plugin Manager helper.xpa`, had been imported earlier and persisted in the shared `/nvme/MPC Documents`; the helper is still required once on 3.10); it runs only his manager, not our SSH or addin steps (his helper copies a fixed, hash-checked file list and never runs the stick's `open.sh`, read from its `bootstrap.sh` v1.2.2). (One unverified community report says a live
 OTA update to "3.10.0" left a device's rootfs still reporting "3.9.1" underneath — if real, that specific device might still take
 an old-scheme stick; not something to rely on.)
+
+**Update (2026-11-24, device: Live III, MPC OS 3.10.1.12): a different, unsigned route exists.** A plain `autorun.sh` in the root of a
+USB drive is offered as root while **Developer mode is ON** (AUTORUN SCRIPT dialog, YES/NO; run as `/bin/sh` by `az01-launch-MPC`, "unprotected
+script", no `.scriptpkg`/`az01-signed-fs`). Developer mode OFF: nothing. See docs/NOTES.md 2026-11-24 for the evidence and how to write one.
+It is not the salted `autorun/` route above (still gone), and it needs Developer mode, where SSH root is already available.
 
 Update (2026-10-20, community-reported, not run by us): the stock **autorun-stick route** (see NOTES.md 2026-10-13 and the
 2026-10-20 entry) is now reported to work on **Gen2** — one user confirmed it on Gen2 and used the same bug to enable SSH.
@@ -114,6 +124,8 @@ was tested on a Gen2 unit is in its hover text, the card's Gen2 row and the Veri
 "Download (Gen2)". A passing aarch64 build is not "tested": that needs the device string. Use e.g. `"device": "MPC Live III (Gen2)"` in `tested.json`.
 The same rule splits the Verified badge (2026-10-12, offline): the newest stable release gets "Verified Gen2" from such an entry (only when it
 has an aarch64 build) and "Verified Gen1" from any other entry, each its own badge and Tier filter option (`verified_on` in `catalog.json`).
+The MPC Sample also runs the aarch64 build but is not Gen2: since 2026-11-05 a test on it gives "Verified Sample", and an entry for the
+Sample only carries `devices` (CATALOG.md, "Device-limited entries").
 Checked in Chromium (Playwright) against a fixture catalog with two Gen2 versions.
 
 ## Developers

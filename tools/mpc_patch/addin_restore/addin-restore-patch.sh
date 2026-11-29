@@ -1,0 +1,642 @@
+#!/bin/sh
+# addin-restore-patch.sh: restore MPC add-ins (LD_PRELOAD addins in /data/mpc-addins) after a reboot on MPC OS 3.10 (Gen1 and Gen2).
+#
+# On MPC OS 3.10, addins load through a systemd drop-in in /run (tmpfs). After every reboot that drop-in is gone, so
+# the addins do not load until someone writes it again. This patch installs a Lua device script that MPC runs at every
+# start. If addins are installed but not loaded, the script writes the /run drop-in and restarts MPC once. The user
+# sees one automatic restart after a reboot; after that, all addins work. Since 1.2.0 it also brings back the 16-pad drum
+# layout patch on Gen2 (its patched copy of MPC runs through a /run drop-in too), with the same single restart.
+#
+# The device script lives on persistent storage (the content drive: /nvme, /sdcard or /storage), so it survives reboots and
+# firmware updates. It does not modify the system image.
+#
+#   sh addin-restore-patch.sh status                  what state the device is in
+#   sh addin-restore-patch.sh install [--confirmed]   install (asks you to type PATCH first)
+#   sh addin-restore-patch.sh uninstall [--confirmed] remove it (asks you to type REMOVE first)
+#   sh addin-restore-patch.sh help
+#
+# Run it ON the device as root (ssh root@<device-ip>).
+# Gen2 (aarch64) and Gen1 (armv7: device-untested). Has an effect when addins are in /data/mpc-addins or the 16-pad patch is on (Gen2).
+#
+# Not affiliated with Akai Professional / inMusic.
+# Source: tools/mpc_patch/addin_restore (src/addin_restore.c; build.sh regenerates this script from script.template.sh).
+set -u
+VERSION=1.2.0
+ADDINS_DIR=/data/mpc-addins
+die() { echo "ERROR: $*" >&2; exit 1; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+find_content_root() {
+    # /storage last: the loopback content drive of a Gen2 unit without NVMe (an MPC One, a Key 37), so a device that resolves
+    # /nvme, /sdcard or /data/UserData today resolves to the same one
+    for r in /nvme /sdcard /data/UserData /storage; do
+        [ -d "$r/MPC Documents" ] && echo "$r" && return 0
+    done
+    return 1
+}
+
+# The installed files are this version's: the same library for this CPU and the same device script.
+is_current() {
+    t=$(mktemp) || return 1
+    h() { md5sum < "$1" | cut -d' ' -f1; }   # md5sum: the MPC's BusyBox has it (the drum-pad patch relies on it too)
+    write_so "$t"; same=1; [ "$(h "$t")" = "$(h "$1/addin_restore.so")" ] || same=0
+    write_lua "$t"; [ "$(h "$t")" = "$(h "$1/addin_restore.lua")" ] || same=0
+    rm -f "$t"; [ $same = 1 ]
+}
+
+install_dir() {
+    root=$(find_content_root) || return 1
+    echo "$root/MPC Documents/Devices/Addin Restore"
+}
+
+# --- arguments
+CMD=${1:-help}; [ $# -gt 0 ] && shift
+CONFIRMED=0
+while [ $# -gt 0 ]; do
+    case "$1" in --confirmed) CONFIRMED=1; shift ;; *) usage 1 ;; esac
+done
+
+need_device() {
+    [ "$(id -u)" = 0 ] || die "run as root on the device"
+    case "$(uname -m)" in aarch64|armv7*) ;; *) die "this patch is for MPC devices (aarch64 or armv7); this one is $(uname -m)" ;; esac
+    find_content_root >/dev/null || die "cannot find content root (no MPC Documents folder in /nvme, /sdcard, /data/UserData or /storage)"
+}
+
+addins_installed() {
+    [ -d "$ADDINS_DIR" ] || return 1
+    for d in "$ADDINS_DIR"/*/; do
+        [ -d "$d" ] || continue
+        for f in "$d"*.so; do [ -f "$f" ] && return 0; done
+    done
+    return 1
+}
+
+addins_loaded() {
+    pid=$(pidof MPC 2>/dev/null | awk '{print $1}') || return 1
+    [ -n "$pid" ] || return 1
+    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -q '^LD_PRELOAD=.*mpc-addins' 2>/dev/null
+}
+
+state_line() { echo "STATE state=$1 supported=$2${3:+ reason=$3}"; }
+
+cmd_status() {
+    if [ "$(id -u)" != 0 ]; then echo "Not root: run this on the device as root."; state_line unsupported 0 not-root; return; fi
+    case "$(uname -m)" in aarch64|armv7*) ;; *) echo "This patch is for MPC devices (aarch64 or armv7); this device is $(uname -m)."; state_line unsupported 0 arch; return ;; esac
+    root=$(find_content_root) || { echo "Cannot find content root."; state_line unsupported 0 no-root; return; }
+    dir="$root/MPC Documents/Devices/Addin Restore"
+    if [ -f "$dir/addin_restore.lua" ] && [ -f "$dir/addin_restore.so" ] && [ -f "$dir/addin_restore.ini" ]; then
+        echo "Installed at: $dir"
+        if ! is_current "$dir"; then
+            echo "An older version is installed. Install updates it to $VERSION (it also brings back the 16-pad drum layout patch on Gen2)."
+            state_line old-patch 1
+            return
+        fi
+        if addins_installed; then
+            n=$(find "$ADDINS_DIR" -maxdepth 2 -name '*.so' 2>/dev/null | wc -l)
+            echo "Addins in $ADDINS_DIR: $n"
+            if addins_loaded; then
+                echo "Addins are currently loaded in MPC (LD_PRELOAD)."
+                state_line patched 1
+            else
+                echo "Addins are NOT currently loaded. They will be restored at the next MPC start."
+                state_line patched 1
+            fi
+        else
+            echo "No addins found in $ADDINS_DIR. The patch is installed but has nothing to restore."
+            state_line patched 1
+        fi
+        return
+    fi
+    if ! addins_installed; then
+        echo "No addins installed in $ADDINS_DIR. Install an addin first (the addin installer does this)."
+        echo "This patch is only useful when you have addins that need restoring after a reboot."
+        state_line stock 1
+    else
+        n=$(find "$ADDINS_DIR" -maxdepth 2 -name '*.so' 2>/dev/null | wc -l)
+        echo "Not installed. $n addin(s) in $ADDINS_DIR."
+        echo "Content root: $root"
+        if addins_loaded; then echo "Addins are currently loaded."; else echo "Addins are NOT currently loaded."; fi
+        state_line stock 1
+    fi
+}
+
+cmd_install() {
+    need_device
+    dir=$(install_dir) || die "cannot determine install directory"
+    update=0
+    if [ -f "$dir/addin_restore.lua" ] && [ -f "$dir/addin_restore.so" ] && [ -f "$dir/addin_restore.ini" ]; then
+        if is_current "$dir"; then echo "Already installed ($VERSION) at $dir. Nothing to do."; state_line patched 1; exit 0; fi
+        update=1
+    fi
+    [ $update = 1 ] && echo "An older version is installed at $dir: it is replaced by $VERSION."
+    echo "Installing the addin restore patch ($VERSION):"
+    echo "  destination: $dir"
+    echo "  files: addin_restore.ini, addin_restore.lua, addin_restore.so"
+    echo "  effect: at every MPC start, if addins in $ADDINS_DIR are not loaded,"
+    echo "          writes a /run systemd drop-in and restarts MPC once. The same for the"
+    echo "          16-pad drum layout patch on Gen2, if it is installed (one restart for both)."
+    echo "  MPC is NOT restarted by this installer. The restore runs at the next MPC start."
+    echo
+    if ! addins_installed && [ ! -f /data/mpc-drumpad/mpc-drum-pad-patch.sh ]; then
+        echo "  NOTE: no addins in $ADDINS_DIR and no 16-pad drum layout patch right now."
+        echo "  The patch has no effect until one of them is installed."
+        echo
+    fi
+    if [ "$CONFIRMED" = 0 ]; then
+        printf "Type PATCH to continue: "
+        read -r a < /dev/tty 2>/dev/null || read -r a
+        [ "$a" = PATCH ] || die "cancelled; nothing was changed"
+    fi
+    mkdir -p "$dir" || die "cannot create $dir"
+    # Write the three files
+    write_lua "$dir/addin_restore.lua.new"
+    write_so  "$dir/addin_restore.so.new"
+    write_ini "$dir/addin_restore.ini.new"
+    [ "$(dd if="$dir/addin_restore.so.new" bs=1 skip=1 count=3 2>/dev/null)" = "ELF" ] || { rm -f "$dir"/addin_restore.*.new; die "the .so came out empty or broken (is openssl on this device?); nothing was changed"; }
+    chmod 644 "$dir/addin_restore.lua.new" "$dir/addin_restore.ini.new"
+    chmod 755 "$dir/addin_restore.so.new"
+    for f in lua so ini; do mv "$dir/addin_restore.$f.new" "$dir/addin_restore.$f" || die "could not put addin_restore.$f in place"; done
+    # Verify
+    [ -f "$dir/addin_restore.lua" ] || die "lua not written"
+    [ -f "$dir/addin_restore.so" ]  || die "so not written"
+    [ -s "$dir/addin_restore.so" ] && [ "$(dd if="$dir/addin_restore.so" bs=1 skip=1 count=3 2>/dev/null)" = "ELF" ] || { rm -f "$dir/addin_restore.lua" "$dir/addin_restore.so" "$dir/addin_restore.ini"; die "the .so came out empty or broken (is openssl on this device?); nothing was installed"; }
+    [ -f "$dir/addin_restore.ini" ] || die "ini not written"
+    so_size=$(wc -c < "$dir/addin_restore.so")
+    echo "Installed ($so_size bytes .so). MPC will pick it up at the next start."
+    echo "After a reboot: MPC starts, the script detects missing addins, writes the"
+    echo "drop-in, and restarts MPC. One restart, then everything works."
+    state_line patched 1
+}
+
+cmd_uninstall() {
+    need_device
+    dir=$(install_dir) || die "cannot determine install directory"
+    if [ ! -d "$dir" ]; then echo "Not installed. Nothing to do."; exit 0; fi
+    if [ ! -f "$dir/addin_restore.lua" ] && [ ! -f "$dir/addin_restore.so" ] && [ ! -f "$dir/addin_restore.ini" ]; then
+        echo "Directory exists but files are missing. Removing directory."
+        rmdir "$dir" 2>/dev/null || rm -rf "$dir"
+        exit 0
+    fi
+    if [ "$CONFIRMED" = 0 ]; then
+        echo "This removes the addin restore device script from: $dir"
+        echo "Addins already loaded in the current MPC session are not affected."
+        echo "After the next reboot, addins will NOT be restored automatically."
+        printf "Type REMOVE to continue: "
+        read -r a < /dev/tty 2>/dev/null || read -r a
+        [ "$a" = REMOVE ] || die "cancelled; nothing was changed"
+    fi
+    rm -f "$dir/addin_restore.lua" "$dir/addin_restore.so" "$dir/addin_restore.ini"
+    rmdir "$dir" 2>/dev/null || true
+    echo "Removed. Addins will not be restored after the next reboot."
+    state_line stock 1
+}
+
+write_lua() {
+    cat > "$1" <<'LUA_PAYLOAD_EOF'
+-- addin_restore: Lua device script that restores LD_PRELOAD addins after a reboot.
+-- Runs inside MPC's Lua VM (io=nil, os=nil; package.loadlib works).
+
+local function find_module()
+    if debug and debug.getinfo then
+        local src = debug.getinfo(1, "S").source
+        if src and src:sub(1,1) == "@" then
+            local dir = src:sub(2):match("(.*/)")
+            if dir then return dir .. "addin_restore.so" end
+        end
+    end
+    for _, root in ipairs({"/nvme", "/sdcard", "/data/UserData"}) do
+        local path = root .. "/MPC Documents/Devices/Addin Restore/addin_restore.so"
+        local f = package.loadlib(path, "*")
+        if f then return path end
+    end
+    return nil
+end
+
+local function log(msg)
+    if print then pcall(print, "[addin-restore] " .. tostring(msg)) end
+end
+
+local function try_restore()
+    log("try_restore start")
+
+    if not package or type(package.loadlib) ~= "function" then
+        log("no package.loadlib")
+        return "no-loadlib"
+    end
+
+    local module = find_module()
+    log("module path: " .. tostring(module))
+    if not module then
+        log("could not find addin_restore.so")
+        return "no-module"
+    end
+
+    local fn, err1, err2 = package.loadlib(module, "addin_restore_check")
+    log("loadlib: fn=" .. tostring(fn) .. " err1=" .. tostring(err1) .. " err2=" .. tostring(err2))
+
+    if type(fn) ~= "function" then
+        log("loadlib failed")
+        return "load-failed"
+    end
+
+    log("calling addin_restore_check")
+    local ok, result = pcall(fn)
+    log("result: ok=" .. tostring(ok) .. " val=" .. tostring(result))
+
+    return "done:" .. tostring(result)
+end
+
+log("script loaded")
+local r = try_restore()
+log("direct: " .. tostring(r))
+
+if addin_restore ~= nil then
+    log("registering OnLoad/OnUnload")
+    function addin_restore.OnLoad()
+        log("OnLoad")
+        return try_restore()
+    end
+    function addin_restore.OnUnload()
+        log("OnUnload")
+    end
+end
+
+return "helper-registered"
+LUA_PAYLOAD_EOF
+}
+write_ini() {
+    cat > "$1" <<'INI_PAYLOAD_EOF'
+[info]
+device=Addin Restore
+manufacturer=OpenMPC
+script=addin_restore.lua
+scriptVersion=1.0
+checksum=dd21e94f08aa4e5850c626278b83391867736b52226901d1133d6028259d5e65
+INI_PAYLOAD_EOF
+}
+write_so() {
+    case "$(uname -m)" in aarch64) write_so_aarch64 "$1" ;; *) write_so_armv7 "$1" ;; esac
+}
+
+write_so_aarch64() {
+    openssl base64 -d > "$1" <<'SO_PAYLOAD_EOF'
+f0VMRgIBAQAAAAAAAAAAAAMAtwABAAAAAAAAAAAAAABAAAAAAAAAACgdAAAAAAAA
+AAAAAEAAOAAIAEAAFQAUAAYAAAAEAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAA
+wAEAAAAAAADAAQAAAAAAAAgAAAAAAAAAAQAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAARDgAAAAAAABEOAAAAAAAAAAABAAAAAAABAAAABQAAABQOAAAAAAAA
+FA4BAAAAAAAUDgEAAAAAAGwLAAAAAAAAbAsAAAAAAAAAAAEAAAAAAAEAAAAGAAAA
+gBkAAAAAAACAGQIAAAAAAIAZAgAAAAAAeAIAAAAAAACABgAAAAAAAAAAAQAAAAAA
+AQAAAAYAAAD4GwAAAAAAAPgbAwAAAAAA+BsDAAAAAAAAAAAAAAAAAAApAAAAAAAA
+AAABAAAAAAACAAAABgAAAIAZAAAAAAAAgBkCAAAAAACAGQIAAAAAAIABAAAAAAAA
+gAEAAAAAAAAIAAAAAAAAAFLldGQEAAAAgBkAAAAAAACAGQIAAAAAAIAZAgAAAAAA
+eAIAAAAAAACABgAAAAAAAAEAAAAAAAAAUeV0ZAYAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAABAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAkAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAAArAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAAA5AAAAEgAAAAAAAAAAAAAAAAAAAAAAAABBAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAABJAAAAEgAAAAAAAAAAAAAAAAAAAAAAAABQAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAABXAAAAEgAAAAAAAAAAAAAAAAAAAAAAAABgAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAABmAAAAEgAAAAAAAAAAAAAAAAAAAAAAAABsAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAABzAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAB6AAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAACAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAACGAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAACMAAAAEgAAAAAAAAAAAAAAAAAAAAAAAACRAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAACZAAAAEgAAAAAAAAAAAAAAAAAAAAAAAACgAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAAClAAAAEgAAAAAAAAAAAAAAAAAAAAAAAACqAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAACwAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAC2AAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAAC+AAAAEgAAAAAAAAAAAAAAAAAAAAAAAADFAAAAEgAAAAAAAAAAAAAA
+AAAAAAAAAADMAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAEgAKACgOAQAAAAAA
+cAYAAAAAAAAAAAEAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAwADAAIA
+AwACAAMAAgACAAIAAwACAAEAAAABAAEA0gAAACAAAAAQAAAAAQABAO0AAAAgAAAA
+AAAAAJeRlgYAAAMA4gAAAAAAAACXkZYGAAACAOIAAAAAAAAAAAAAAAEAAAAcAAAA
+AQAAABoAAACgAAAAAAAAABwAAABFowAcHQAAAB0AAAAcAAAAAAAAABEAAAAMAAAA
+AAAAABkAAAAWAAAAGAAAAAAAAAAAAAAAAAAAABsAAAAOAAAAAAAAABUAAAAXAAAA
+AAAAAAkAAAAHAAAACAAAAAAAAAAGAAAAGgAAAAsAAAATAAAAAAAAAAAAAAAKAAAA
+AAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAA
+AAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANAAAAAAAAABIAAAAQAAAA
+AwAAAAUAAAAAAAAADwAAAAAAAAAUAAAAAF9fZ21vbl9zdGFydF9fAGFkZGluX3Jl
+c3RvcmVfY2hlY2sAZ2V0ZW52AHRpbWUAc25wcmludGYAb3BlbmRpcgByZWFkZGly
+AHN0cmxlbgBzdHJjbXAAY2xvc2VkaXIAZm9wZW4AZmdldGMAZmNsb3NlAHN0cnN0
+cgBta2RpcgBmcHV0cwBmcHV0YwBmb3JrAHdhaXRwaWQAc2V0c2lkAG9wZW4AZHVw
+MgBjbG9zZQBfZXhpdABmcHJpbnRmAGFjY2VzcwBzeXN0ZW0Ac2xlZXAAbGlicHRo
+cmVhZC5zby4wAEdMSUJDXzIuMTcAbGliYy5zby42AGxpYmFkZGluX3Jlc3RvcmUu
+c28AAAAAAAAAGwIAAAAAAAEEAAABAAAAAAAAAAAAAAAgGwIAAAAAAAIEAAABAAAA
+AAAAAAAAAAAoGwIAAAAAAAIEAAACAAAAAAAAAAAAAAAwGwIAAAAAAAIEAAADAAAA
+AAAAAAAAAAA4GwIAAAAAAAIEAAAEAAAAAAAAAAAAAABAGwIAAAAAAAIEAAAFAAAA
+AAAAAAAAAABIGwIAAAAAAAIEAAAGAAAAAAAAAAAAAABQGwIAAAAAAAIEAAAHAAAA
+AAAAAAAAAABYGwIAAAAAAAIEAAAIAAAAAAAAAAAAAABgGwIAAAAAAAIEAAAJAAAA
+AAAAAAAAAABoGwIAAAAAAAIEAAAKAAAAAAAAAAAAAABwGwIAAAAAAAIEAAALAAAA
+AAAAAAAAAAB4GwIAAAAAAAIEAAAMAAAAAAAAAAAAAACAGwIAAAAAAAIEAAANAAAA
+AAAAAAAAAACIGwIAAAAAAAIEAAAOAAAAAAAAAAAAAACQGwIAAAAAAAIEAAAPAAAA
+AAAAAAAAAACYGwIAAAAAAAIEAAAQAAAAAAAAAAAAAACgGwIAAAAAAAIEAAARAAAA
+AAAAAAAAAACoGwIAAAAAAAIEAAASAAAAAAAAAAAAAACwGwIAAAAAAAIEAAATAAAA
+AAAAAAAAAAC4GwIAAAAAAAIEAAAUAAAAAAAAAAAAAADAGwIAAAAAAAIEAAAVAAAA
+AAAAAAAAAADIGwIAAAAAAAIEAAAWAAAAAAAAAAAAAADQGwIAAAAAAAIEAAAXAAAA
+AAAAAAAAAADYGwIAAAAAAAIEAAAYAAAAAAAAAAAAAADgGwIAAAAAAAIEAAAZAAAA
+AAAAAAAAAADoGwIAAAAAAAIEAAAaAAAAAAAAAAAAAADwGwIAAAAAAAIEAAAbAAAA
+AAAAAAAAAAAxNi1wYWQgZHJ1bSBsYXlvdXQgcGF0Y2ggaW5zdGFsbGVkIGFuZCBu
+b3QgYWN0aXZlOiBydW5uaW5nIGl0cyByZWFwcGx5AHcAZ3VhcmQgZmlsZSBleGlz
+dHMsIGFscmVhZHkgcmFuIHRoaXMgYm9vdABzeXN0ZW1jdGwgcmVzdGFydCBhY3Zz
+AG5vIGFkZGlucyBmb3VuZCBpbiAvZGF0YS9tcGMtYWRkaW5zACVzJXMAL2RhdGEv
+bXBjLWFkZGlucy8lcy8lcwBOT1QgbG9hZGVkOiAlcwBub3RoaW5nIHRvIHJlc3Rh
+cnQgZm9yAC5zbwBhbGwgYWRkaW5zIGxvYWRlZCwgbm90aGluZyB0byBkbwAvcHJv
+Yy9zZWxmL2Vudmlyb24AY2Fubm90IHdyaXRlIGRyb3AtaW4AYWRkaW5zIGRyb3At
+aW4gd3JpdHRlbgAvcnVuL3N5c3RlbWQvc3lzdGVtAGVudiAtaSBQQVRIPS91c3Iv
+c2JpbjovdXNyL2Jpbjovc2JpbjovYmluIEhPTUU9L3Jvb3Qgc2ggJyVzJyByZWFw
+cGx5ID4+JyVzJyAyPiYxIDwvZGV2L251bGwAL2RhdGEvbXBjLWRydW1wYWQvbXBj
+LWRydW0tcGFkLXBhdGNoLnNoAC90bXAvYWRkaW4tcmVzdG9yZS5sb2cAL3J1bi9z
+eXN0ZW1kL3N5c3RlbS9hY3ZzLnNlcnZpY2UuZC85MC1tcGMtYWRkaW5zLmNvbmYA
+L3J1bi9zeXN0ZW1kL3N5c3RlbS9hY3ZzLnNlcnZpY2UuZC85NC1tcGMtZHJ1bXBh
+ZC5jb25mAC9ydW4vYWRkaW4tcmVzdG9yZS1kb25lAGRyb3AtaW4gd3JpdHRlbiwg
+cmVzdGFydGluZyBNUEMgb25jZQAvcnVuL3N5c3RlbWQAcmVzdGFydCBmYWlsZWQA
+Zm9yayBmYWlsZWQAZGFlbW9uLXJlbG9hZCBmYWlsZWQAc3lzdGVtY3RsIGRhZW1v
+bi1yZWxvYWQAL3J1bi9zeXN0ZW1kL3N5c3RlbS9hY3ZzLnNlcnZpY2UuZAAlZABh
+AEFSX1JPT1QAL2RhdGEvbXBjLWRydW1wYWQvU1RPQ0sAL2RhdGEvbXBjLWRydW1w
+YWQvTVBDAFtTZXJ2aWNlXQpFbnZpcm9ubWVudD1MRF9QUkVMT0FEPQBmb3VuZCAl
+cyBhZGRpbihzKQAxNi1wYWQgZHJvcC1pbiB3cml0dGVuIChyZWFwcGx5IGV4aXQg
+JXMpADE2LXBhZCBsZWZ0IHN0b2NrIChyZWFwcGx5IGV4aXQgJXMpAGNoZWNraW5n
+IGFkZGlucyAoMS4yLjApAFthZGRpbi1yZXN0b3JlXSAAb2sKAHJlc3RhcnRpbmcK
+AAAAAIAAALAAgEX5QAAAtGwCABTAA1/W/Xu6qfxvAan6ZwKp+F8DqfZXBKn0TwWp
+/xNA0f9DBdEfIAPVoPb3MGQCAJQIAQCwgP//kABgN5HhAx+qH+EvOYwBAJSA//+Q
+AJwxkbcBAJTAAAA0gP//kAAEKZHhAx+qhAEAlEYBABTgAx+qVwIAlPsDAKqC//+Q
+QpQqkR8gA9WDahAQhP//kIRQKpHggwCRgSWAUlECAJTggwCRUwIAlKAPALT8C0CR
+9QMAqvQDHyqW//+Q1u4qkZf//5D3niuRnIMAkR0BALC94zORmP//kBirKpHgAxWq
+SAIAlIAGALQITEA5+QMAqh+5AHFA//9U4AtAkeODAJEkTwCRAIAAkQFLgFLiAxaq
+NAIAlOALQJEAgACRNQIAlAAEALT6AwCqNgIAlGADALTzAxuqG0wAkeADG6o1AgCU
+HxAA8cMAAFRoAwCL4QMXqgANANEzAgCUoAAANOADGqooAgCUgP7/tQsAABQIUIBS
+I08AkQFQgFKAdiib4gMYquQDG6oXAgCUCAQAUR/9CXGUJpQa+wMTquADGqolAgCU
+n0IAccv5/1TgAxWqIQIAlAQAABTgAxWqHgIAlBQHADSJ//+QKTEskUjujVIgAcA9
+6Q9AkeATQJHIDaByKcE8kWH///AhlCuRAIAAkf+DADko8Q+44AuQPRICAJTABgC0
+k4mI0hZKitL4C0CR8wuq8raIqfL1AwCqU6rI8vYpyPL3Ax+qk+np8pao5/IYgwCR
+4AMVqgcCAJQgAQA0HwQAMUADAFToBgCRCf1N04kAALUAazc49wMIqvb//xcfazc4
+9wMfqugTUPmJM0D4HwET6yABVvrh/f9U6AtAkWL///BCNCuRCIEAkeCDAJEBAIRS
+Ay0AkdMBAJQNAAAUYP//8AAEKpGTAAAUNwEAtOgLQJEIgQCRH2k3OOgTUPmJM0D4
+HwET6yABVvqA/f9U4AMVquQBAJSfBgBxSw8AVPcDFCrzAx8qFQEAkLXiM5F2///w
+1gYrkfgDF6rggwCR4QMVqtwBAJSgAAC14AMWquEDFapzBgAR2QAAlBgHAPG1AgqR
+wf7/VGL///BCcDSR4EMAkQECgFLjAxQqqgEAlGD///AA5DWR4UMAkcwAAJTzDAA0
+dP//8JSWKpEfIAPV9VMQEOALQJFk///whJAykQCAAJGBJYBS4gMUquMDFaqZAQCU
+4AtAkaE9gFIAgACRvQEAlOALQJFk///whCwtkQCAAJGBJYBS4gMUquMDFaqNAQCU
+4AtAkaE9gFIAgACRsQEAlOALQJFk///whOQzkQCAAJGBJYBS4gMUquMDFaqBAQCU
+4AtAkaE9gFIAgACRpQEAlOATQJFk///whOgvkQCAAJGBJYBS4gMUquMDFap1AQCU
+4BNAkWH///Ah/CiRAIAAkYgBAJQfAADx9gefGmAMALT0AwCqYP//8ABcNZHhAxSq
+lAEAlOCDAJHhAxSqkQEAlOiDQDkVAQCQteIzkR8BAHHzF58a4IMAkeEDFaqBAQCU
+IAEAtZMAADVAB4BS4QMUqogBAJTgAxWq4QMUqoEBAJTzAx8q9wYA8bUCCpFB/v9U
+QAGAUuEDFKp+AQCU4AMUqmwBAJRg///wANAskUEAABRi///wQnA0keBDAJEBAoBS
+4wMUKkMBAJRg///wAOQ1keFDAJFlAACUYP//8ACsK5HhAx+qYQAAlPYDHypg///w
+AOwukYsAAJTgAQA0YP//8AAENZGHAACUYAEANGD///AApDSRgwAAlOAAADRg///w
+AMAwkX8AAJQfAABx8xefGgIAABTzAx8qyAITKmgBADZg///wABQ4kYgAAJRVAQCU
+YAL4N0ADADThAx+q4gMfKlQBAJQEAAAUYP//8AAEOJF+AACU4AMfKv8TQJH/QwWR
+9E9FqfZXRKn4X0Op+mdCqfxvQan9e8aowANf1mD///AAADORrP7/F2D///AAfCyR
+4QMfqi0AAJTN//8XQQEAlDgBAJTgBAA1YP//8ADELpFBAIBSPwEAlMAB+DfhAx8q
+9AMAKj8BAJTgAxQqIQCAUjwBAJTgAxQqQQCAUjkBAJSfDgBxYwAAVOADFCo5AQCU
+swAANHQAAJQfAABx6AefGgIAABToAx8qyAIIKh8FAHEBAQBUYP//8AD8MZHhAx+q
+CgAAlOADG6qjAACUBQAAFGD///AAQCuR4QMfqgMAAJTgAx8qJwEAlP+DBdH0TxWp
+9AMBqvMDAKpi///wQpQqkR8gA9UjOhAQZP//8ISML5HgEwCRgSWAUv2bAPn+VxSp
+zAAAlGH///AhfDSR4BMAkeAAAJTAAgC09QMAqmD///AAwDeR4QMVqu4AAJSfAgDx
+aP//8AhBOJECAZSa4AMVquEDE6oLAQCUQAGAUuEDFaroAACU4AMVqvRPVan+V1Sp
+/ZtA+f+DBZHSAAAU9E9Vqf2bQPn+V1Sp/4MFkcADX9b/AwXR5AMAqmL///BClCqR
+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
+dS52ZXJzaW9uAC5nbnUudmVyc2lvbl9yAC5nbnUuaGFzaAAuaGFzaAAuZHluc3Ry
+AC5yZWxhLmR5bgAucmVsYS5wbHQALnJvZGF0YQAudGV4dAAuaW5pdAAuZmluaQAu
+cGx0AC5keW5hbWljAC5nb3QALmdvdC5wbHQALnJlbHJvX3BhZGRpbmcALmJzcwAu
+Y29tbWVudAAuc2hzdHJ0YWIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAALAAAA
+AgAAAAAAAAAAAgAAAAAAAAACAAAAAAAAuAIAAAAAAAAGAAAAAQAAAAgAAAAAAAAA
+GAAAAAAAAAAJAAAA////bwIAAAAAAAAAuAQAAAAAAAC4BAAAAAAAADoAAAAAAAAA
+AQAAAAAAAAACAAAAAAAAAAIAAAAAAAAAFgAAAP7//28CAAAAAAAAAPQEAAAAAAAA
+9AQAAAAAAABAAAAAAAAAAAYAAAACAAAABAAAAAAAAAAAAAAAAAAAACUAAAD2//9v
+AgAAAAAAAAA4BQAAAAAAADgFAAAAAAAAIAAAAAAAAAABAAAAAAAAAAgAAAAAAAAA
+AAAAAAAAAAAvAAAABQAAAAIAAAAAAAAAWAUAAAAAAABYBQAAAAAAAPAAAAAAAAAA
+AQAAAAAAAAAEAAAAAAAAAAQAAAAAAAAANQAAAAMAAAACAAAAAAAAAEgGAAAAAAAA
+SAYAAAAAAAALAQAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAD0AAAAEAAAA
+AgAAAAAAAABYBwAAAAAAAFgHAAAAAAAAGAAAAAAAAAABAAAAAAAAAAgAAAAAAAAA
+GAAAAAAAAABHAAAABAAAAEIAAAAAAAAAcAcAAAAAAABwBwAAAAAAAIgCAAAAAAAA
+AQAAABAAAAAIAAAAAAAAABgAAAAAAAAAUQAAAAEAAAAyAAAAAAAAAPgJAAAAAAAA
++AkAAAAAAAAZBAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAFkAAAABAAAA
+BgAAAAAAAAAUDgEAAAAAABQOAAAAAAAAaAkAAAAAAAAAAAAAAAAAAAQAAAAAAAAA
+AAAAAAAAAABfAAAAAQAAAAYAAAAAAAAAfBcBAAAAAAB8FwAAAAAAABgAAAAAAAAA
+AAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAZQAAAAEAAAAGAAAAAAAAAJQXAQAAAAAA
+lBcAAAAAAAAUAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAGsAAAABAAAA
+BgAAAAAAAACwFwEAAAAAALAXAAAAAAAA0AEAAAAAAAAAAAAAAAAAABAAAAAAAAAA
+AAAAAAAAAABwAAAABgAAAAMAAAAAAAAAgBkCAAAAAACAGQAAAAAAAIABAAAAAAAA
+BgAAAAAAAAAIAAAAAAAAABAAAAAAAAAAeQAAAAEAAAADAAAAAAAAAAAbAgAAAAAA
+ABsAAAAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAH4AAAABAAAA
+AwAAAAAAAAAIGwIAAAAAAAgbAAAAAAAA8AAAAAAAAAAAAAAAAAAAAAgAAAAAAAAA
+AAAAAAAAAACHAAAACAAAAAMAAAAAAAAA+BsCAAAAAAD4GwAAAAAAAAgEAAAAAAAA
+AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAlgAAAAgAAAADAAAAAAAAAPgbAwAAAAAA
++BsAAAAAAAAAKQAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAJsAAAABAAAA
+MAAAAAAAAAAAAAAAAAAAAPgbAAAAAAAAfAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA
+AQAAAAAAAACkAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAB0HAAAAAAAAK4AAAAAAAAA
+AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA
+SO_PAYLOAD_EOF
+}
+
+# Gen1 (armv7) build of the same addin_restore.c (arm-linux-gnueabihf-gcc, Debian bullseye; needs GLIBC 2.4)
+write_so_armv7() {
+    openssl base64 -d > "$1" <<'SO_PAYLOAD_EOF'
+f0VMRgEBAQAAAAAAAAAAAAMAKAABAAAAAAAAADQAAABEGgAAAAQABTQAIAAJACgA
+FwAWAAYAAAA0AAAANAAAADQAAAAgAQAAIAEAAAQAAAAEAAAAAQAAAAAAAAAAAAAA
+AAAAAOsKAADrCgAABAAAAAAAAQABAAAA7AoAAOwKAQDsCgEAtAwAALQMAAAFAAAA
+AAABAAEAAACgFwAAoBcCAKAXAgBAAQAAYAgAAAYAAAAAAAEAAQAAAOAYAADgGAMA
+4BgDAAAAAAAAKQAABgAAAAAAAQACAAAAoBcAAKAXAgCgFwIAwAAAAMAAAAAGAAAA
+BAAAAFLldGSgFwAAoBcCAKAXAgBAAQAAYAgAAAQAAAABAAAAUeV0ZAAAAAAAAAAA
+AAAAAAAAAAAAAAAABgAAAAAAAAABAABw3AUAANwFAADcBQAAEAAAABAAAAAEAAAA
+BAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAgAAAAJAAAAAAAAAAAAAAA
+EgAAACsAAAAAAAAAAAAAABIAAAAwAAAAAAAAAAAAAAASAAAAOQAAAAAAAAAAAAAA
+EgAAAEEAAAAAAAAAAAAAABIAAABJAAAAAAAAAAAAAAASAAAAUAAAAAAAAAAAAAAA
+EgAAAFcAAAAAAAAAAAAAABIAAABgAAAAAAAAAAAAAAASAAAAZgAAAAAAAAAAAAAA
+EgAAAGwAAAAAAAAAAAAAABIAAABxAAAAAAAAAAAAAAASAAAAeAAAAAAAAAAAAAAA
+EgAAAH8AAAAAAAAAAAAAABIAAACFAAAAAAAAAAAAAAASAAAAiwAAAAAAAAAAAAAA
+EgAAAJEAAAAAAAAAAAAAABIAAACWAAAAAAAAAAAAAAASAAAAngAAAAAAAAAAAAAA
+EgAAAKUAAAAAAAAAAAAAABIAAACqAAAAAAAAAAAAAAASAAAArwAAAAAAAAAAAAAA
+EgAAALUAAAAAAAAAAAAAABIAAAC7AAAAAAAAAAAAAAASAAAAwwAAAAAAAAAAAAAA
+EgAAAMoAAAAAAAAAAAAAABIAAADRAAAAAAAAAAAAAAASAAAAEAAAABALAQBIBwAA
+EgALAAAAAQACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAMAAwACAAMA
+AgADAAIAAgACAAMAAgABAAEAAQDXAAAAIAAAABAAAAABAAEA8QAAACAAAAAAAAAA
+FGlpDQAAAwDnAAAAAAAAABRpaQ0AAAIA5wAAAAAAAAABAAAAHQAAAAEAAAAaAAAA
+oAAAAB0AAABFowAcHgAAAB4AAAAOAAAAAAAAAAAAAAAAAAAAFgAAAAAAAAAAAAAA
+EAAAAAAAAAAXAAAADwAAABoAAAAcAAAAHQAAABUAAAAAAAAAAAAAABsAAAAFAAAA
+AAAAABMAAAARAAAAGQAAAAAAAAAJAAAAAAAAAAoAAAAAAAAADAAAABIAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAABgAAAAMAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAA0AAAAAAAAACAAAAAAAAAAEAAAABwAAAAEAAAAAAAAA
+FAAAAAsAAAAAAAAAGAAAAAAAAAAAX19nbW9uX3N0YXJ0X18AYWRkaW5fcmVzdG9y
+ZV9jaGVjawBnZXRlbnYAdGltZQBzbnByaW50ZgBvcGVuZGlyAHJlYWRkaXIAc3Ry
+bGVuAHN0cmNtcABjbG9zZWRpcgBmb3BlbgBmZ2V0YwBiY21wAGZjbG9zZQBzdHJz
+dHIAbWtkaXIAZnB1dHMAZnB1dGMAZm9yawB3YWl0cGlkAHNldHNpZABvcGVuAGR1
+cDIAY2xvc2UAX2V4aXQAZnByaW50ZgBhY2Nlc3MAc3lzdGVtAHNsZWVwAGxpYnB0
+aHJlYWQuc28uMABHTElCQ18yLjQAbGliYy5zby42AGxpYmFkZGluX3Jlc3RvcmUu
+c28AAGAYAgAVAQAAEAUBAAEAAADcDwEAAQAAAHAYAgAWAQAAdBgCABYCAAB4GAIA
+FgMAAHwYAgAWBAAAgBgCABYFAACEGAIAFgYAAIgYAgAWBwAAjBgCABYIAACQGAIA
+FgkAAJQYAgAWCgAAmBgCABYLAACcGAIAFgwAAKAYAgAWDQAApBgCABYOAACoGAIA
+Fg8AAKwYAgAWEAAAsBgCABYRAAC0GAIAFhIAALgYAgAWEwAAvBgCABYUAADAGAIA
+FhUAAMQYAgAWFgAAyBgCABYXAADMGAIAFhgAANAYAgAWGQAA1BgCABYaAADYGAIA
+FhsAANwYAgAWHAAAAAAAADE2LXBhZCBkcnVtIGxheW91dCBwYXRjaCBpbnN0YWxs
+ZWQgYW5kIG5vdCBhY3RpdmU6IHJ1bm5pbmcgaXRzIHJlYXBwbHkAdwBndWFyZCBm
+aWxlIGV4aXN0cywgYWxyZWFkeSByYW4gdGhpcyBib290AHN5c3RlbWN0bCByZXN0
+YXJ0IGFjdnMAbm8gYWRkaW5zIGZvdW5kIGluIC9kYXRhL21wYy1hZGRpbnMAJXMl
+cwAvZGF0YS9tcGMtYWRkaW5zLyVzLyVzAE5PVCBsb2FkZWQ6ICVzAG5vdGhpbmcg
+dG8gcmVzdGFydCBmb3IALnNvAGFsbCBhZGRpbnMgbG9hZGVkLCBub3RoaW5nIHRv
+IGRvAGNhbm5vdCB3cml0ZSBkcm9wLWluAGFkZGlucyBkcm9wLWluIHdyaXR0ZW4A
+L3J1bi9zeXN0ZW1kL3N5c3RlbQBlbnYgLWkgUEFUSD0vdXNyL3NiaW46L3Vzci9i
+aW46L3NiaW46L2JpbiBIT01FPS9yb290IHNoICclcycgcmVhcHBseSA+Piclcycg
+Mj4mMSA8L2Rldi9udWxsAC9kYXRhL21wYy1kcnVtcGFkL21wYy1kcnVtLXBhZC1w
+YXRjaC5zaAAvdG1wL2FkZGluLXJlc3RvcmUubG9nAC9ydW4vc3lzdGVtZC9zeXN0
+ZW0vYWN2cy5zZXJ2aWNlLmQvOTAtbXBjLWFkZGlucy5jb25mAC9ydW4vc3lzdGVt
+ZC9zeXN0ZW0vYWN2cy5zZXJ2aWNlLmQvOTQtbXBjLWRydW1wYWQuY29uZgAvcnVu
+L2FkZGluLXJlc3RvcmUtZG9uZQBkcm9wLWluIHdyaXR0ZW4sIHJlc3RhcnRpbmcg
+TVBDIG9uY2UAL3J1bi9zeXN0ZW1kAHJlc3RhcnQgZmFpbGVkAGZvcmsgZmFpbGVk
+AGRhZW1vbi1yZWxvYWQgZmFpbGVkAHN5c3RlbWN0bCBkYWVtb24tcmVsb2FkAC9y
+dW4vc3lzdGVtZC9zeXN0ZW0vYWN2cy5zZXJ2aWNlLmQAJWQAYQBBUl9ST09UAC9k
+YXRhL21wYy1kcnVtcGFkL1NUT0NLAC9kYXRhL21wYy1kcnVtcGFkL01QQwBbU2Vy
+dmljZV0KRW52aXJvbm1lbnQ9TERfUFJFTE9BRD0AZm91bmQgJXMgYWRkaW4ocykA
+MTYtcGFkIGRyb3AtaW4gd3JpdHRlbiAocmVhcHBseSBleGl0ICVzKQAxNi1wYWQg
+bGVmdCBzdG9jayAocmVhcHBseSBleGl0ICVzKQBjaGVja2luZyBhZGRpbnMgKDEu
+Mi4wKQBbYWRkaW4tcmVzdG9yZV0gAG9rCgByZXN0YXJ0aW5nCgAAAC9wcm9jL3Nl
+bGYvZW52aXJvbgAAFDCf5RQgn+UDMI/gAiCT5wAAUuMe/y8BtQIA6mQNAQAAAAAA
+8E8t6VPfTeIB2U3ifAaf5QAAj+CxAgDrdBaf5QAgoONwBp/lARCP4AAAj+AAIMHl
+ABCg48MBAOtcBp/lAACP4PABAOsAAFDjBAAACkwGn+UAAI/gABCg47oBAOtUAQDq
+AACg4wCwoOOgAgDrDACN5SBAjeIoJp/lSx+g4yQ2n+UkBp/lAiCP4AMwj+AAAI/g
+AACN5QQAoOGYAgDrBACg4ZoCAOsAAFDjegAACvx1n+UC6o3i+GWf5SCgjuIHcI/g
+IFCN4gZgj+AAQKDhBACg4ZICAOsAAFDjOQAACgCAoOELAPjlLgBQ4/f//woKAKDh
+lh+g4wcgoOEFMKDhAICN5X4CAOsKAKDhgAIA6wAAUOMlAAAKAJCg4YACAOsAAFDj
+HwAACoxVn+UFUI/gC3CA4gcAoOF9AgDrBABQ4wUAADoAAIfgBRCg4QMAQOJ7AgDr
+AABQ4wQAAAoJAKDhbwIA6wAAUOPw//8aCwAA6gBwjeULAYvgQCWf5QodoOOAA4bg
+CDCg4QIgj+BcAgDrAQBA4n8SAOMBAFDhAbCLMhx1n+UHcI/gCQCg4WgCAOsgUI3i
+EABb48T//7oEAKDhYwIA6wMAAOoEAKDhYAIA6wAAW+MwAAAK6ASf5QHpjeLkFJ/l
+DyCg4wAAj+AAcKDjzwpg9CAAjuIBEI/gADCg4SBwzeXCCkP0ci8G424gQOMAIIPl
+UgIA6wAAUOMvAAAKqISf5QBAoOEIgI/gBACg4U8CAOsAAFDjBwAACgEAcOMZAAAK
+ARCH4qEmsOECAAAaBwDK5wFwoOHz///qAACg4wgQoOEHAMrnCgCg4QsgoONDAgDr
+AABQ4wBwoOPq//8aVCSf5QswiuIgAI3iAhqg4wIgj+AaAgDrDgAA6jAEn+UAgKDj
+AACP4JoAAOoAAFfjCAAAChwUn+UAAKDjBwDK5woAoOEBEI/gCyCg4ywCAOsAAFDj
+6f//CgQAoOEsAgDrAQBb430AALrwg5/lIECN4gBwoOMLUKDhCICP4AQAoOEGEKDh
+JgIA6wAAUOMDAAAaCACg4QYQoOELAQDrAXCH4gpthuIBUFXi8///GrAjn+UQQI3i
+EBCg4wswoOECII/gBACg4e4BAOuYA5/lBBCg4QAAj+D8AADrAABX42oAAAqEQ5/l
+AuqN4oBjn+UgcI7ifAOf5QRAj+AGYI/gSx+g4wAAj+AAAI3lBwCg4QQgoOEGMKDh
+2gEA6wcAoOHtEQDjAwIA60wDn+VLH6DjBCCg4QYwoOEAAI/gAACN5QcAoOHPAQDr
+BwCg4e0RAOP4AQDrJAOf5UsfoOMEIKDhBjCg4QAAj+AAAI3lBwCg4cQBAOsHAKDh
+7REA4+0BAOv8Ap/lAemN4iBwjuJLH6DjAACP4AAAjeUHAKDhBCCg4QYwoOG3AQDr
+2BKf5QcAoOEBEI/gywEA6wAAUOMAgKDhAYAAE2MAAAoAQKDhyAKf5QQQoOEAAI/g
+2gEA6yBgjeIEEKDhBgCg4dYBAOsgAN3lqHKf5RAPb+EHcI/goFKg4QYAoOEHEKDh
+xgEA6wAAUOMIAAAaAABV4wIAABo6AKDjBBCg4csBAOsHAKDhBBCg4cQBAOsAUKDj
+Cn2H4gGwW+Lu//8aCgCg4wQQoOHBAQDrBACg4a8BAOtEAp/lAACP4A0AAOokIp/l
+EECN4hAQoOMLMKDhAiCP4AQAoOGBAQDrDAKf5QQQoOEAAI/gjwAA6wACn+UAgKDj
+AACP4AAQoOOKAADr/AGf5QAAj+C3AADrAFCg4wAAUOMOAAAK6AGf5QAAj+CxAADr
+AABQ4wkAAArYAZ/lAACP4KwAAOsAAFDjBAAACsgBn+UAAI/gpwAA6xAPb+GgUqDh
+BQCY4QsAAAq0AZ/lAACP4LQAAOuVAQDrAQBw4wwAANoAAFDjEAAACgAQoOMAIKDj
+kgEA6wIAAOqAAZ/lAACP4KgAAOsAAKDjU9+N4gHZjeLwj73obAGf5QAAj+Cg/v/q
+LAGf5QAAj+DN///qhwEA634BAOsAAFDjJgAAGkgBn+UCEKDjAACP4IQBAOsAAFDj
+DAAASgAQoOMAQKDhgwEA6wQAoOEBEKDjgAEA6wQAoOECEKDjfQEA6wMAVOMBAAA6
+BACg4X0BAOsAAKDjAABV4wIAAAqlAADrAABQ4wEAABMAAIjhAQBQ4wYAABrcAJ/l
+ABCg4wAAj+A2AADrDACd5ecAAOsDAADqxACf5QAQoOMAAI/gLwAA6wAAoONrAQDr
+vv7+/6QNAgBd//7/2P3+/7H7/v/h+/7/QA0CAMj7/v+/+/7/BA4CAH/7/v/m+v7/
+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
+BgYIAQkBGAEZASIARAFMaW5rZXI6IExMRCAxOC4xLjYAY2xhbmcgdmVyc2lvbiAx
+OC4xLjYgKGh0dHBzOi8vZ2l0aHViLmNvbS96aWdsYW5nL3ppZy1ib290c3RyYXAg
+OThiYzZiZjRmYzQwMDk4ODhkMzM5NDFkYWY2YjYwMGQyMGE0MmE1NikAAC5keW5z
+eW0ALmdudS52ZXJzaW9uAC5nbnUudmVyc2lvbl9yAC5nbnUuaGFzaAAuaGFzaAAu
+ZHluc3RyAC5yZWwuZHluAC5BUk0uZXhpZHgALnJlbC5wbHQALnJvZGF0YQAudGV4
+dAAuaW5pdAAuZmluaQAucGx0AC5keW5hbWljAC5nb3QALmdvdC5wbHQALnJlbHJv
+X3BhZGRpbmcALmJzcwAuQVJNLmF0dHJpYnV0ZXMALmNvbW1lbnQALnNoc3RydGFi
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAA
+CwAAAAIAAABUAQAAVAEAAOABAAAGAAAAAQAAAAQAAAAQAAAACQAAAP///28CAAAA
+NAMAADQDAAA8AAAAAQAAAAAAAAACAAAAAgAAABYAAAD+//9vAgAAAHADAABwAwAA
+QAAAAAYAAAACAAAABAAAAAAAAAAlAAAA9v//bwIAAACwAwAAsAMAABwAAAABAAAA
+AAAAAAQAAAAAAAAALwAAAAUAAAACAAAAzAMAAMwDAAD4AAAAAQAAAAAAAAAEAAAA
+BAAAADUAAAADAAAAAgAAAMQEAADEBAAADwEAAAAAAAAAAAAAAQAAAAAAAAA9AAAA
+CQAAAAIAAADUBQAA1AUAAAgAAAABAAAAAAAAAAQAAAAIAAAARgAAAAEAAHCCAAAA
+3AUAANwFAAAQAAAACwAAAAAAAAAEAAAAAAAAAFEAAAAJAAAAQgAAAOwFAADsBQAA
+4AAAAAEAAAARAAAABAAAAAgAAABaAAAAAQAAADIAAADQBgAA0AYAABsEAAAAAAAA
+AAAAAAgAAAABAAAAYgAAAAEAAAAGAAAA7AoBAOwKAADACgAAAAAAAAAAAAAEAAAA
+AAAAAGgAAAABAAAABgAAAKwVAQCsFQAADAAAAAAAAAAAAAAABAAAAAAAAABuAAAA
+AQAAAAYAAAC4FQEAuBUAAAgAAAAAAAAAAAAAAAQAAAAAAAAAdAAAAAEAAAAGAAAA
+wBUBAMAVAADgAQAAAAAAAAAAAAAQAAAAAAAAAHkAAAAGAAAAAwAAAKAXAgCgFwAA
+wAAAAAYAAAAAAAAABAAAAAgAAACCAAAAAQAAAAMAAABgGAIAYBgAAAQAAAAAAAAA
+AAAAAAQAAAAAAAAAhwAAAAEAAAADAAAAZBgCAGQYAAB8AAAAAAAAAAAAAAAEAAAA
+AAAAAJAAAAAIAAAAAwAAAOAYAgDgGAAAIAcAAAAAAAAAAAAAAQAAAAAAAACfAAAA
+CAAAAAMAAADgGAMA4BgAAAApAAAAAAAAAAAAAAEAAAAAAAAApAAAAAMAAHAAAAAA
+AAAAAOAYAAAeAAAAAAAAAAAAAAABAAAAAAAAALQAAAABAAAAMAAAAAAAAAD+GAAA
+fAAAAAAAAAAAAAAAAQAAAAEAAAC9AAAAAwAAAAAAAAAAAAAAehkAAMcAAAAAAAAA
+AAAAAAEAAAAAAAAA
+SO_PAYLOAD_EOF
+}
+
+case "$CMD" in
+    status) cmd_status ;;
+    install) cmd_install ;;
+    uninstall) cmd_uninstall ;;
+    help|-h|--help) usage 0 ;;
+    *) usage 1 ;;
+esac

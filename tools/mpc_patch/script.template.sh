@@ -24,7 +24,7 @@
 #
 # WARNINGS
 #  - It modifies the factory MPC OS. Do it only if you are comfortable with that; you use it at your own risk.
-#  - It works ONLY on the builds it knows (Force / MPC OS 3.9.1.2, Gen1 MPC OS 3.10.0, Gen2 3.9.1 and 3.10.0), checked by the exact
+#  - It works ONLY on the builds it knows (Force / MPC OS 3.9.1.2, Gen1 MPC OS 3.10.0, Gen2 3.9.1, 3.10.0 and 3.10.1), checked by the exact
 #    checksum of /usr/bin/MPC. On anything else it refuses.
 #  - A firmware update replaces /usr/bin/MPC and removes the patch. Run this again after updating (it will refuse until
 #    this project supports the new build).
@@ -41,6 +41,7 @@ PATCHED_MD5=@@PATCHED_MD5@@
 V1_MD5=10a7d0bb4e5fb66ffaa6b2c6a001eef2     # the earlier Machinedrum-only patch (mpc-vst-machinedrum release/mpc_patch)
 V2_MD5=730c959f317ea405c472f273342bc235     # this patch with the name table of 2026-10-01 (it still said "TR-Kit")
 V3_MD5=f899e581cba179a831212083f9a55ae0     # this patch with the name table of 2026-10-02 (before Machinemodule and Lucky Dip)
+V4_MD5=7cf96599ec61b1079688f253f3b65b9f     # this patch up to script version 9 (before 8X8 and 9X9)
 BK=${MPC_PATCH_BACKUP:-/sdcard/MPC-backup}
 REG=$BK/orig-regions.txt
 FULL=$BK/MPC-3.9.1.2.orig
@@ -52,10 +53,11 @@ PATCH_DATA='@@PATCH@@'
 # MPC Gen1 (Live / One / X / Key; armv7 like the Force, same in-place method): MPC OS 3.10.0. Picked by the checksum of the MPC found.
 STOCK_G1_310=@@STOCK_G1_310@@
 PATCHED_G1_310=@@PATCHED_G1_310@@
+OLD_G1_310=496c22afe2f57f5c583072a02d754f07   # Gen1 3.10.0 with this patch up to script version 9 (before 8X8 and 9X9)
 PATCH_DATA_G1_310='@@PATCH_G1_310@@'
 pick_build() {   # $1 = md5 of /usr/bin/MPC: switch the globals to the Gen1 build when it is one (else the Force's 3.9.1.2 stay)
     case "$1" in
-        "$STOCK_G1_310"|"$PATCHED_G1_310") STOCK_MD5=$STOCK_G1_310; PATCHED_MD5=$PATCHED_G1_310; PATCH_DATA=$PATCH_DATA_G1_310
+        "$STOCK_G1_310"|"$PATCHED_G1_310"|"$OLD_G1_310") STOCK_MD5=$STOCK_G1_310; PATCHED_MD5=$PATCHED_G1_310; PATCH_DATA=$PATCH_DATA_G1_310
             FULL=$BK/MPC-3.10.0-Gen1.orig; BUILD="Gen1 MPC OS 3.10.0" ;;
     esac
 }
@@ -68,7 +70,7 @@ usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 if [ -n "$TEST" ]; then F=$TEST; else F=$MNT/usr/bin/MPC; fi
 
 state_of() {   # md5 -> word
-    case "$1" in "$STOCK_MD5") echo stock ;; "$PATCHED_MD5") echo patched ;; "$V1_MD5"|"$V2_MD5"|"$V3_MD5") echo old-patch ;; *) echo unknown ;; esac
+    case "$1" in "$STOCK_MD5") echo stock ;; "$PATCHED_MD5") echo patched ;; "$V1_MD5"|"$V2_MD5"|"$V3_MD5"|"$V4_MD5"|"$OLD_G1_310") echo old-patch ;; *) echo unknown ;; esac
 }
 
 need_root_device() {
@@ -248,10 +250,16 @@ G2_ROOTMPC=${MPC_G2_ROOTMPC:-/usr/bin/MPC}
 G2_TEST=${MPC_G2_TEST:-}                  # set: no systemctl, no running-MPC check (offline tests)
 STOCK_G2_391=@@STOCK_391@@
 STOCK_G2_310=@@STOCK_310@@
+STOCK_G2_3101=@@STOCK_3101@@
+STOCK_G2_3101R=@@STOCK_3101R@@
 PATCHED_G2_391=@@PATCHED_391@@
 PATCHED_G2_310=@@PATCHED_310@@
+PATCHED_G2_3101=@@PATCHED_3101@@
+PATCHED_G2_3101R=@@PATCHED_3101R@@
 PATCH_DATA_G2_391='@@PATCH_391@@'
 PATCH_DATA_G2_310='@@PATCH_310@@'
+PATCH_DATA_G2_3101='@@PATCH_3101@@'
+PATCH_DATA_G2_3101R='@@PATCH_3101R@@'
 
 g2_sysd() { [ -n "$G2_TEST" ] || systemctl "$@"; }
 g2_source() {   # the MPC this system runs when we are not installed: a bind-mount drop-in of someone else's, else the root's
@@ -267,6 +275,8 @@ g2_pick() {   # $1 = stock md5 -> sets G2_ID, G2_STOCK, G2_PATCHED, G2_DATA; ret
     case "$1" in
         "$STOCK_G2_391") G2_ID=3.9.1; G2_STOCK=$STOCK_G2_391; G2_PATCHED=$PATCHED_G2_391; G2_DATA=$PATCH_DATA_G2_391 ;;
         "$STOCK_G2_310") G2_ID=3.10.0; G2_STOCK=$STOCK_G2_310; G2_PATCHED=$PATCHED_G2_310; G2_DATA=$PATCH_DATA_G2_310 ;;
+        "$STOCK_G2_3101R") G2_ID=3.10.1; G2_STOCK=$STOCK_G2_3101R; G2_PATCHED=$PATCHED_G2_3101R; G2_DATA=$PATCH_DATA_G2_3101R ;;
+        "$STOCK_G2_3101") G2_ID=3.10.1; G2_STOCK=$STOCK_G2_3101; G2_PATCHED=$PATCHED_G2_3101; G2_DATA=$PATCH_DATA_G2_3101 ;;
         *) return 1 ;;
     esac
 }
@@ -283,6 +293,10 @@ g2_need() {
     [ -n "$G2_TEST" ] || { [ "$(id -u)" = 0 ] || die "run as root on the device"; command -v systemctl >/dev/null || die "systemctl not found (not an MPC OS device?)"; }
     SRC=$(g2_source); [ -f "$SRC" ] || die "$SRC not found"
     SRC_MD5=$(md5 "$SRC")
+    # Run from inside MPC (the Plugin Manager's CHECK/UNDO are children of MPC), /usr/bin/MPC is OUR patched copy, bind-mounted by the
+    # drop-in: its checksum is a patched one, not a stock one (device, Live III 3.10.1, 2026-11-15: "unsupported"). Our own copy and
+    # the stock checksum it was made from are recorded in $G2, so use that.
+    if [ -f "$G2/MPC" ] && [ -f "$G2/STOCK" ] && [ "$SRC_MD5" = "$(md5 "$G2/MPC")" ]; then SRC_MD5=$(cat "$G2/STOCK"); fi
     g2_pick "$SRC_MD5" && return 0
     G2_ID=; return 1
 }
@@ -292,7 +306,7 @@ g2_cmd_status() {
     echo "MPC this system runs: $SRC (checksum $SRC_MD5)"
     prepared=0; [ -f "$G2/MPC" ] && [ -f "$G2/STOCK" ] && [ "$(cat "$G2/STOCK")" = "$SRC_MD5" ] && prepared=1
     if [ -z "$G2_ID" ]; then
-        st=unsupported; sup=0; echo "State: not a Gen2 build this script knows (MPC OS 3.9.1 or 3.10.0). 'install' will not touch it."
+        st=unsupported; sup=0; echo "State: not a Gen2 build this script knows (MPC OS 3.9.1, 3.10.0 or 3.10.1). 'install' will not touch it."
     elif [ -f "$G2_DROPIN" ] && [ "$(g2_running_md5)" = "$G2_PATCHED" ]; then
         st=patched; sup=1; echo "State: PATCHED and running (Gen2 $G2_ID; plugin names: @@NAMES@@)."
     else

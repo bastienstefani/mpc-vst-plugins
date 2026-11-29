@@ -43,6 +43,47 @@ None of this needs the device's own SSH yet. Both the firmware path and the outp
 instead of typing one, and the output folder step also lists this computer's mounted drives (`/api/drives`; Linux, macOS and
 Windows): pick a mounted USB stick there and Build writes the stick straight onto it, with nothing left to copy by hand.
 
+## The start screen
+
+A few questions, one per screen: **which MPC** (model tiles, grouped Gen1 (with the Force) and Gen2; this also picks the build),
+**which MPC OS** (3.10.1 or later, 3.9.1 or earlier, or "not sure", which says where to look), then on 3.9.1 or earlier **SSH?**.
+The answer is a plan: numbered steps marked "on this computer" or "on the MPC", each with a line saying what happens next, and
+the alternatives under **Other ways**. The wording matches the catalog site's Install page guide (`tools/catalog_site/guide.js`):
+change both together.
+
+| MPC OS | Answer | Plan | Other ways |
+|---|---|---|---|
+| 3.10.1+ | (no question) | turn on VST2 Support, then three collapsed ways to put the Plugin Manager in `VST2 Plugins`: over Wi-Fi (Developer mode), USB cable (Controller Mode), stick or card | plugins (and ROMs) straight onto the stick |
+| 3.9.1 or earlier | no SSH | the one-prompt Plugin Manager stick (Force: the turn-on-SSH stick) | the turn-on-SSH stick |
+| 3.9.1 or earlier | SSH | Install over Wi-Fi (Connect) | |
+
+An answer saved by an older version (the removed 3.9.1 Wi-Fi question) asks the SSH question again.
+The Force on 3.10.1 or later is not supported yet and says so. The button shows only that part of the page; **All tools** (top right)
+shows every section and the USB stick / Install over Wi-Fi (SSH) tabs. The answers are kept in the browser (localStorage), so the app
+opens on the plan next time; **Start over** clears them. After connecting, one line names the model, MPC OS, VST2 Support, plugins still
+to move and the Plugin Manager version (read in the same SSH round trip as the rest); on 3.10.1 device patches are not offered and the
+move box shows only when there is something to move.
+
+## MPC OS 3.10.1 and later: plugin stick
+
+MPC OS 3.10.1 loads plugins from a `VST2 Plugins` folder at the root of any drive (Preferences, Enhancements: Enable Enhancements and
+VST2 Support). The **USB stick** tab's first section writes the plugins you tick (the OpenMPC Plugin Manager VST is ticked for you) into
+`<drive>/VST2 Plugins/<Manufacturer> - VST - <Name>/`: each release's plugin folder as it is, with a `plugin.json` written from its
+`plugin-meta.xml` when the release has none (`file32` for Gen1, `file64` for Gen2, the `.so` at the folder root). Downloads are checked
+against the catalog's SHA-256 and opened with the same package checks as an install. A plugin already on the stick is replaced and keeps
+its `user_data` folders (your ROMs). Packages with symbolic links are refused (a FAT stick cannot hold them: install those with the
+Plugin Manager). Nothing on the MPC is modified; insert the stick and restart MPC to see the plugins under External VST Plugins.
+API: `POST /api/vst2stick {out, arch, ids}`, progress on `/api/stick/job` (`vst2stick.go`).
+After the write, chosen plugins that declare `user_files` (their ROMs) get a **Your ROMs and files** row: each file is checked with the
+catalog's rules on the computer and the good ones are written into `<plugin folder>/<path>/` on the stick (`POST /api/vst2stick/userfiles`).
+
+**Moving existing installs (3.10.1).** On 3.10.1 the plugin browser no longer lists plugins registered in `MPC.settings` (every
+install made before), though saved projects still load them. Connected over SSH (Developer mode starts it on 3.10.1), the install tab's
+**MPC OS 3.10.1: move your plugins to VST2 Plugins** box runs `tools/vst2_migrate.sh` on the device: **Check** prints what it would
+copy; **Move** stops MPC, copies every plugin folder (user files included, plus shared skin folders such as `AW Skin`) into
+`VST2 Plugins` on the same drive with a `plugin.json`, and starts MPC. Nothing is deleted and `MPC.settings` is not edited.
+`vst2_migrate.sh` in this folder is an embedded copy of `tools/vst2_migrate.sh` (a test keeps them identical). API: `POST /api/vst2migrate {apply}`.
+
 ## What it does, in order
 
 1. **Connect:** SSH as root with your password, a key in `~/.ssh` (no passphrase), or neither on a device whose root has no password. It reads the device (32-bit ARM or Gen2 aarch64: Gen2 gets the catalog's aarch64 zips; `tar`?

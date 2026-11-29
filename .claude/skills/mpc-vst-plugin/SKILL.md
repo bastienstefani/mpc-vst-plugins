@@ -136,8 +136,11 @@ look -- yellow chassis, red buttons, dark knobs -- see mpc-vst/docs/NOTES.md). N
 from: pick theme colours on purpose instead of leaving the default.
 
 `gen_vst.py` runs `tools/skin_check.py` on every built skin: `warning: skin:` lines name overlapping touch boxes (TOUCH:
-narrow with `bw=` or move), boxes past 1280x628 (EDGE) and Q-Links on parameters the page doesn't show (QLINK). Fix them.
-Check offline before deploying: composite TUI.json + PNGs into a preview image (`tools/studio.py preview`)
+narrow with `bw=` or move), boxes past 1280x628 (EDGE), Q-Links on parameters the page doesn't show (QLINK), names running into other names or
+knobs (TEXT) and art text under a knob's body (INK). Fix them.
+Check offline before deploying: composite TUI.json + PNGs into a preview image (`tools/studio.py preview`; `--params`
+shows the defaults, `SKIN_PREVIEW=<dir>` on gen_vst.py writes it every build). From a hardware panel photo,
+`tools/panel_import.py` writes a first layout with a knob on each control it finds
 and look at it -- and if the app has a real screenshot/mockup (its `docs/*.png`, or its own shadow
 page's look), compare against *that*, not just "does this look like a plausible skin". Skin-only changes
 need no restart.
@@ -184,6 +187,14 @@ Parameter entries feeding `gen_vst.py` (`tools/params.py` format) can carry:
   on each one, which broke Q-Links on the automation screen (NOTES 2026-10-21). Polled readouts catch up within 100 ms.
   A param that other unpolled text depends on (a machine selector behind `dynamic_name` labels, a `"poll": false`
   readout bound with `get=`, or a `when=` panel that follows a param the engine derives from this one) takes `"refresh_display": true` to ask for one on its writes. `step_of` buttons always ask.
+- Each UpdateDisplay also restarts MPC's PRESET drawer. A screen that lights tiles or changes text while playing (a
+  playhead) can keep it from opening: `"defines"` `ON_NO_UPDATE_PREFIX` (tiles with that key prefix report by automate
+  only) and `LIT_UPDATE_ON_TEXT_POLL` (one UpdateDisplay 100 ms after the first change) bring it to one a bar or less.
+  `ECHO_GUARD_POLLED_ONLY` lets `"poll": false` list tiles act at every touch; `OPTION_ANSWER_INDEX` reads a numeric option
+  answer as an index first (docs/PORTING.md section 2).
+- `"automatable": false` -- `param_t.automatable`: `effCanBeAutomated` says no, keeping UI plumbing (browsers, page and prev/next
+  buttons, readouts) out of MPC's automation lists. MPC caches it at load, so turning it off later drops saved lanes; Q-Link/CC
+  response of such a param is not yet checked on a device (docs/PORTING.md section 2).
 - `vst.json`'s `"tile"` (a 270x110 PNG) becomes `Plugin Skins/browser_images/soundsmode.png` plus
   `Presets/0000-Default.xpl` in the skin folder (`tools/xpl.py`): the Sounds > INSTRUMENTS browser draws the
   artwork and a tap opens the plugin. MPC indexes `Presets/` at startup, so a new preset file needs a restart.
@@ -212,6 +223,17 @@ vst.json `"presets": "presets.json"` (the wrapper's own list) or `"programs": {"
 param) makes the plugin report VST programs; MPC lists them in the plugin header's PRESET menu (seen loading on a Force,
 2026-10-07). Details: docs/PORTING.md.
 The host test checks names, picking and the host redraw. A re-pick of the current program is ignored (JUCE does it at load).
+
+## MPC Sample page
+The MPC Sample's UI shows no plugin skin. vst.json `"sample_page"` gives a wrapper port its own 320x240 page through
+mpc-addin-sample-draw-handler (`wrapper/sample_page.h`): a `"dial"` param, K1-K3 `"banks"` with pickup, `"lines"` readouts,
+and the engine's optional `mpc_engine_sample_draw()` for the rest (no engine lock: read state as a screen thread would).
+Inert on every other device. The page opens on the first audio block after effMainsChanged (not for scan/probe instances, nor
+the idle second instance MPC Sample 1.4 makes of a pad's Knob FX) and posts its changes to the
+next audio block. Offline checks: `tools/test_sample_page.sh <vst.json>` (TSan, a stand-in draw handler), and a stand-in
+"MPC Sample" host with the addin preloaded and `MPC_SDRAW_TEST_FB` as the screen (docs/PORTING.md). The desktop VST3
+wrapper ignores it. As a Knob FX on MPC Sample 1.4, an effect's three knobs (and SHIFT) follow vst.json `"knob_fx"`, or else
+the page's first two banks: `gen_vst.py` writes `build/knob-fx.json` and `release.py` puts it in `plugin.json` (PORTING.md).
 
 ## MIDI control and the engine lock
 CC 20-35 drive the first page's Q-Links, NRPN n sets parameter n (vst.json `"cc"`/`"nrpn": false` to turn off; the
@@ -268,9 +290,13 @@ docs/SKIN_VARIANTS.md.
 - `tools/screenshot.sh <ssh target> out.png [--plugin]`: a screenshot of what the device shows now (read-only DRM grab; NOTES.md).
 - `tools/probe_device.sh` (read-only): arch, CPU, audio workers, plugin formats. VST3 is **not** compiled into MPC OS
   (Force, 2026-09-24): don't build VST3 ports.
+- `poc/alsatrace/` (`build.sh`, `test.sh`): a log-only addin that records every ALSA PCM call MPC makes (open, hw/sw params,
+  start/drop, per-period counts) to `/tmp/alsatrace.log`, for working out what an audio addin must answer; install, reproduce,
+  uninstall (each restarts MPC, so ask). The log appears once MPC opens audio, about 30 s after the restart. `build/tools/mpc_negotiate`
+  replays MPC's negotiation against any PCM name on the device (NOTES.md 2026-11-22).
 
 ## Catalog
-Every release must be catalog-conformant: `tools/release.py ... --repo owner/name --license <SPDX> [--id x] [--requires "..."]`
+Every release must be catalog-conformant: `tools/release.py ... --repo owner/name --license <SPDX> [--id x] [--requires "..."] [--depends <id>[>=X.Y.Z]] [--conflicts <id>]`
 (CI inputs `plugin_id`, `license`, `requires`), then `tools/catalog_check.py <zip> --catalog` must say OK. A new port also needs
 one `catalog/plugins/<id>.json` PR and public source + licence (docs/PORTING.md section 5, docs/CATALOG.md, catalog/README.md).
 More than 5 entries by one author from one repo need a collection (`catalog/collections/<id>.json`, `"collection"` on each entry) or
@@ -279,6 +305,17 @@ Publish drafts only after a device smoke test, and ask before installing (it res
 
 ## Device patches
 `tools/mpc_patch/` holds opt-in scripts that change the device, listed in `catalog/patches.json` (`docs/PATCHES.md`): the 16-pad drum layout, drive exec, and button remap (`hwremap/`, vendored from akai_standalone_remap). They are not part of a plugin release. Do not run one on the user's device without asking.
+
+## MIDI sequencer plugins (Euclid, Acid, Maze Sequencer)
+Learned porting Euclid (formerly Euclidier) in 2026-11; the rules that keep a sequencer in time and quiet:
+- **Run the sequencer inside the plugin**, not as a child process fed a MIDI clock. Make it a library with no threads, I/O, allocation or globals after construction; the audio thread owns it; the UI/worker thread sends commands through a lock-free ring and reads values from a snapshot the audio thread publishes each block (the worker applies commands itself if no audio is running). A child process costs a hop, about a second to start, a gap when it dies, and stray messages.
+- **Time is samples.** A note's end is `now + samples`; a note-off due in a block goes out before that block's note-ons. Make the clock from the host's song position: send a block's 24-PPQN ticks at the block's start (look-ahead), cut them at the loop end the host reports, re-anchor with a Song Position Pointer at Start, at every wrap or locate and once a bar, and hold the high-water mark when `ppqPos` steps back a little (a tempo change) so nothing plays twice (`transport_grid.h` in Acid, Maze and Euclid).
+- **Notes leave through the plugin's own ALSA sequencer port** (MPC does not take a plugin's VST MIDI output): one client per instance named after the plugin ("Name", "Name 2"), messages written at the block's start. The port name is what a saved project routes from, so renaming a plugin means the user picks the input again.
+- **No hanging notes.** The note-off goes on the channel of the note-on; end the sounding note before the next one; end everything on Stop and before a value that changes the note (gate, channel, mode, enable). Read what the old code really sends: the Euclid engine sent a controller, not a note-off, for DRUM-mode lanes.
+- **Test it in three layers before the device:** an oracle test against the old code (same values and ticks, compare every note), a long bookkeeping run with edits, locates and stops (every on has an off, none overlap, nothing after Stop), and an end-to-end test through the fake host that hands over every message with its block (each note in the block that holds its step, hits counted against a model written apart from the code: loops, tempo changes, locates, stop/starts, edits). On the device, record the port (`arecordmidi -p <client>:0 -b 60 -t 10000 f.mid`, one tick = 0.1 ms) and fit the step grid before and after a change.
+- **Defaults and order.** Initial parameter values must be the real defaults (the host writes parameter 0 back after loading). The parameter order is frozen: new choices are new parameters appended, and a saved value that must be exact (a 32-step pattern) is stored as 16-bit halves. On a restore, apply the writes in dependency order (selection, modes, then the rest, a hand-made pattern last).
+- **A replaced or renamed plugin needs an installer that removes the old one** (same uid: its plugin-list entry, and a folder named like the old one that holds the old plugin's files), keeps the user's data by moving it, backs up `MPC.settings`, is safe to run twice, and is tested offline against a fake device. Via the catalog the zip's own `install.sh` runs, which replaces the entry by uid but leaves a renamed folder behind: pass `release.py --retire '<vendor> - VST - <old name>'` (the installer removes that folder only if its `mpc-plugin.json` carries this plugin's id, after moving the `--user-data` files into the new folder), or keep the old folder name with `--folder-name` where the layout allows it.
+- **On the device:** every MPC restart needs the user's yes; batch changes between restarts; log what you need (a line in the plugin's log) instead of screenshotting each step, and when the user says they will tap, stop driving the screen.
 
 ## Agent habits (learned the hard way)
 - **GitHub from the CLI:** `gh issue view` can fail with a Projects (classic) GraphQL error; use
@@ -297,9 +334,9 @@ A change is not done until the docs it touches are updated in the same PR (CLAUD
 |---|---|
 | a verified device fact, measurement or bug | `docs/NOTES.md`: dated section, device, MPC OS version, "offline only" if it is |
 | a vst.json key, `defines` option, `params.json` field or layout.conf widget | `tools/gen_vst.py` / `tools/shadow_skin.py` docstring, `docs/PORTING.md` checklist, this skill |
-| the wrapper or the engine contract (`wrapper/`) | `wrapper/engine.h` comment, `docs/NOTES.md`, README "What's possible" / limitations, PORTING if ports must act; a change to what `vst2_wrap.c` does for ports (a new `defines` option, param field) also asks whether `vst3_wrap.c` needs it (docs/DESKTOP_VST3.md) |
+| the wrapper or the engine contract (`wrapper/`) | `wrapper/engine.h` comment, `docs/NOTES.md`, README "What you can build" / `docs/COMPATIBILITY.md` limitations, PORTING if ports must act; a change to what `vst2_wrap.c` does for ports (a new `defines` option, param field) also asks whether `vst3_wrap.c` needs it (docs/DESKTOP_VST3.md) |
 | a build, toolchain, release or installer step | `docs/RELEASING.md`, `docs/PORTING.md`, `tools/*.sh` header comments, this skill's Pipeline |
-| the catalog, a registry field or a release check | `docs/CATALOG.md`, `docs/CATALOG_SPEC.md`, `catalog/README.md`, `docs/ROADMAP.md` |
+| the catalog, a registry field or a release check | `docs/CATALOG.md`, `docs/CATALOG_SPEC.md`, `catalog/README.md`, `docs/ROADMAP.md`, `docs/CATALOG_REVIEW.md` checklist if reviewers must check it |
 | a feature shipped or a limitation fixed | `docs/ROADMAP.md` (Done), README, and remove the now-false limitation line |
 | a new tool or script | its header comment, this skill, README if users run it |
 | a gotcha you hit twice | "Gotchas" or "Agent habits" above |

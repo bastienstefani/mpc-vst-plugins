@@ -5,7 +5,7 @@ II's screen, its four Q-Link knobs and its data wheel. Original code (GPL-3.0-or
 Xfer Records: no Serum code, presets, wavetables or artwork. The built-in wavetables are computed when the plugin loads,
 the presets are original, and you can load your own `.wav` wavetables.
 
-Status: **0.5.0, offline only** (2026-11-11; 16 effect slots and the Splitter are new in 0.5.0, the on / off switch per
+Status: **0.5.1, offline only** (2026-11-29; packaged for MPC OS 3.10.1 in 0.5.1; 16 effect slots and the Splitter are new in 0.5.0, the on / off switch per
 slot in 0.4.0, the Serum 2 preset import in 0.3.0, the envelope curves and shape editors in 0.2.0). It builds for Gen1 (armv7) and Gen2 (aarch64) and passes the host tests and a sanitizer stress run;
 nothing has run on a device yet. See `TESTING.md`.
 
@@ -64,8 +64,21 @@ exactly (12 dB/octave crossovers taken off by subtraction), so a Splitter with n
 A Splitter switched off leaves the slots set to a band playing on the whole sound. A band selector with no Splitter
 before it does nothing.
 
+## Install
+- **MPC OS 3.10.1 and later** (Menu > Preferences > Enhancements: "Enable Enhancements" and "External Plugin Support" on):
+  unzip `Philtre-<version>-mpc-sdk.zip` on a computer and copy its folder `bastienstefani - VST - Philtre` into the `VST2 Plugins`
+  folder of the MPC's internal drive (`/sdcard/VST2 Plugins/` on Gen1, `/nvme/VST2 Plugins/` on a Live III; make the
+  folder if it is not there), then restart MPC. The folder holds both builds (`philtre-arm32.so`, `philtre-arm64.so`) and a
+  `plugin.json` that tells MPC which one to load. With root SSH, the per-CPU zip's `install.sh` does the same (on 3.10.1+
+  it installs into `VST2 Plugins` when the drive has that folder; `-t "/sdcard/VST2 Plugins"` makes sure).
+- **MPC OS 3.9.1 and earlier:** `Philtre-<version>-mpc-armv7.zip` (Gen1) or `-mpc-aarch64.zip` (Gen2): `sh install.sh` as root
+  (into `/sdcard/Synths`, registered in `MPC.settings`), or drop the zip into the desktop installer app.
+- **Moving to `VST2 Plugins` from an install in `Synths`:** remove `/sdcard/Synths/bastienstefani - VST - Philtre` (copy its `wavetables/` out first if you
+  added tables). MPC OS
+  3.10.1 draws an old `Synths` copy's skin over the `VST2 Plugins` one (docs/NOTES.md, 2026-11-02).
+
 ## Your own wavetables
-Put `.wav` files in the plugin's `wavetables/` folder (`<Synths folder>/bastienstefani - VST - Philtre/wavetables/`, up to
+Put `.wav` files in the plugin's `wavetables/` folder (`<plugin folder>/wavetables/`, the plugin folder being in `VST2 Plugins` or `Synths`; up to
 3 sub-folder levels, 64 files). Frames are 2048 samples (or what a `clm ` chunk says, as many wavetable editors write it),
 up to 256 per table; a file shorter than 2048 samples is one single-cycle frame. 16/24/32-bit PCM or 32-bit float, the
 left channel of a stereo file. The list is read when the plugin is inserted; a file loads on a background thread when a
@@ -93,12 +106,22 @@ pip install zstandard                    # Serum 2 presets are Zstandard-compres
 python3 ports/philtre/tools/serum2_import.py -o out <preset files or folders>
 python3 ports/philtre/tools/serum2_import.py -o out --tables "<Serum 2 Presets>/Tables" <presets>   # with the wavetables
 ```
-Then copy `out/Presets/*.xpl` into `<Synths folder>/bastienstefani - VST - Philtre/Presets/` on the MPC and restart MPC
-(it reads that folder at startup); the presets are on Philtre's preset page (Sounds > INSTRUMENTS, tap the Philtre tile).
+**The plugin path.** A preset names the file of the plugin it is for, and MPC refuses one whose path differs from the
+installed plugin's ("not for this plugin"); that path depends on the device and how Philtre was installed. The sure way:
+on the MPC, load Philtre on a track and save a preset from its window (disk icon), for example `reference`; it lands in
+`MPC Documents/Plugin Presets/Instruments/bastienstefani - VST - Philtre/`. Copy it to the computer and convert with
+`--reference reference.xpl`: every preset then carries that preset's plugin line. Without it the converter guesses: MPC OS
+3.10.1+ (the default) `/sdcard/VST2 Plugins/bastienstefani - VST - Philtre/philtre.so` (`--so philtre-arm32.so` when the
+folder came from the `-mpc-sdk.zip`), `--mpc-os 3.9.1` `/sdcard/Synths/...`, `--synths <folder>` any other.
+
+Then copy `out/Presets/*.xpl` into the `Presets/` folder of Philtre's plugin folder and restart MPC (it reads that folder
+at startup): the presets are on Philtre's preset page (Sounds > INSTRUMENTS, a short tap on the Philtre tile). Or copy them
+next to your reference preset and load them from the plugin window's folder icon (double-tap a file: LOAD enables only
+then).
 With `--tables`, also copy `out/wavetables/serum2/` into the plugin's `wavetables/` folder: each oscillator then plays
 Serum's own table (Philtre reads Serum's 2048-sample frames), and until the file is there a built-in table chosen from the
 file's name stands in. An upgrade of Philtre replaces the plugin folder except `wavetables/`: copy the presets again.
-`--synths` sets the Synths folder written in the files (default `/sdcard/Synths`). File names keep to ASCII letters,
+File names keep to ASCII letters,
 digits, spaces, `-` and `_` (MPC's load screen refused a name with extra dots); do not rename them with dots. On Windows (PowerShell or cmd), do not end a quoted path
 with a backslash (`'...\Tables'`, not `'...\Tables\'`): the backslash escapes the closing quote and the path swallows the
 next argument; the converter stops and says so.
@@ -190,6 +213,9 @@ displays (redrawing costs MPC's screen thread a lot), dragging effects to reorde
 in the matrix, sample-based noise, MPE, and a 2.x skin (the skin is MPC OS 3.x only).
 
 ## Changes
+- 0.5.1 (2026-11-29): released for MPC OS 3.10.1: the zips carry a `plugin.json` for `VST2 Plugins`, the installer picks
+  that folder on 3.10.1+, and a `-mpc-sdk.zip` holds both builds in one folder (open-mpc's release tools re-pinned). The
+  Serum 2 import writes the 3.10.1 plugin path by default and takes `--reference`, `--mpc-os`, `--so`. No sound change.
 - 0.5.0 (2026-11-11): 16 effect slots (slots 9-16 and their matrix destinations appended), the Splitter effect and a
   band selector per slot; the Serum 2 import keeps Serum's Splitter and the effects in its bands.
 - 0.4.0 (2026-11-11): an on / off switch per effect slot (`fx1_on` ... `fx8_on`, appended: projects and presets from

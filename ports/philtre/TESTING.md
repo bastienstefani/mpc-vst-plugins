@@ -60,9 +60,18 @@ To calibrate a `[g]` unit: in Serum 2, save Init, then the same with one control
 | Skin | `skin_check`, previews of FX 1-4 ... 13-16 and MOD | four FX sub-pages; the band selector (ALL, BAND 1-3) sits at the foot of each slot, with no name so it clears the MIX knob; the destination list has an FX 9-16 column |
 | Host test x86 and aarch64, builds | as for 0.1.0 | PASSED (400 parameters); armv7 and aarch64 without warnings, glibc 2.29 / 2.34 |
 
+## Offline, 0.5.1 (2026-11-29): packaged for MPC OS 3.10.1
+| Check | How | Result |
+|---|---|---|
+| Tools | open-mpc's main merged in (2f9e345), `tools_ref` re-pinned | `test/run.sh`, the x86 host test, the armv7 and aarch64 builds: PASSED, no warnings, glibc 2.29 / 2.34 |
+| Packages | the workflow's packaging step run locally (`release.py` for both CPUs, `catalog_check.py --catalog`, `sdk_zip.py`) | OK, 0 warnings; each zip's plugin folder has a `plugin.json` (`file32` / `file64`); `Philtre-0.5.1-mpc-sdk.zip` holds one folder with `philtre-arm32.so` and `philtre-arm64.so`; `install.sh` picks `VST2 Plugins` on 3.10.1+ |
+| Converter | `test/test_import.py` | PASSED: the 3.10.1 path by default, `--mpc-os 3.9.1`, `--reference` (the MPC's plugin line kept as it is, the state the converter's), another plugin's preset refused |
+
 ## On the device (MPC Live II, to do)
-Install: unzip `Philtre-<version>-mpc-armv7.zip` on the MPC and run `./install.sh` as root (it stops MPC, backs up
-`MPC.settings`, registers the plugin and starts MPC), or drop the zip into the MPC plugin installer app.
+Install: on MPC OS 3.10.1+, copy the folder of `Philtre-<version>-mpc-sdk.zip` into `/sdcard/VST2 Plugins/` and restart MPC
+(README, "Install"; remove an older copy in `/sdcard/Synths` first); before 3.10.1, unzip `Philtre-<version>-mpc-armv7.zip`
+on the MPC and run `./install.sh` as root (it stops MPC, backs up `MPC.settings`, registers the plugin and starts MPC), or
+drop the zip into the MPC plugin installer app.
 
 | # | Check | How | Expect |
 |---|---|---|---|
@@ -90,5 +99,6 @@ Install: unzip `Philtre-<version>-mpc-armv7.zip` on the MPC and run `./install.s
 | 22 | Compared to Serum | play the same preset in Serum 2 and on the MPC | note what differs most (LFO rates, levels, filter type): the `[g]` units to calibrate first |
 | 23 | FX switch | FX tab: put Distortion in slot 1, play, tap its switch off and on | the sound loses and gets back the distortion, without a click; the switch shows the state after a project reload |
 | 24 | Splitter | FX tab: slot 1 Splitter (3 bands), slot 2 Distortion on Band 3, slot 3 Reverb on All; press FX for slots 5-16 | only the highs distort, the reverb takes the whole sound; FX pages 1-4 ... 13-16 cycle |
+| 25 | MPC OS 3.10.1 | install from the `-mpc-sdk.zip` into `VST2 Plugins`; save a `reference` preset; convert with `--reference` and load a converted preset from the tile and from the plugin window | Philtre is listed and loads; the converted presets load (note the `file=` MPC wrote in `reference.xpl`) |
 
 Record the results here and in `tested.json` (device, MPC OS version, date).

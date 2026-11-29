@@ -199,8 +199,10 @@ Parameter entries feeding `gen_vst.py` (`tools/params.py` format) can carry:
   `Presets/0000-Default.xpl` in the skin folder (`tools/xpl.py`): the Sounds > INSTRUMENTS browser draws the
   artwork and a tap opens the plugin. MPC indexes `Presets/` at startup, so a new preset file needs a restart.
 - More `.xpl` presets: the chunk is the engine's `get_param("state")` text plus a NUL, so `xpl.xpl()` can write
-  presets with the full state (`ports/philtre/tools/serum2_import.py` converts Serum 2 presets that way). A
-  hand-copied file needs the real `.so` path in `file=`, and an upgrade replaces the plugin folder (NOTES 2026-11-03).
+  presets with the full state (`ports/philtre/tools/serum2_import.py` converts Serum 2 presets that way). MPC
+  refuses one whose `file=` is not the installed plugin's path ("not for this plugin"; docs/SDK-PORTING.md), which differs
+  per device and install (`Synths` or `VST2 Plugins`, `x.so` or `x-arm32.so`): copy the `<PLUGIN>` line of a preset saved
+  on the device (the converter's `--reference`). An upgrade replaces the plugin folder (NOTES 2026-11-03).
 - In `layout.conf`, a stepper's `prev=`/`next=` can call a different param's key than the one it displays,
   and `get=` (paired with the widget's own separate "Text" handle) can display a different key than the one
   it steps -- both needed together when the DSP's stepping verb and its human-readable name live on

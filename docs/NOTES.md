@@ -3304,3 +3304,13 @@ ASCII letters, digits, spaces, `-` and `_` only (at most 32 characters). To chec
   `kParamFreq` the first crossover; the second crossover's key and default, and the mode's, are not known yet (one
   preset seen). The converter maps them to Philtre's Splitter and band selectors.
 
+## 2026-11-29: Osmium and Philtre packaged for MPC OS 3.10.1 (offline only)
+- Their zips had been built with this repo's tools pinned at 35257c5, which is not after `release.py` started writing
+  `plugin.json` (2b49af4) nor the installer's `VST2 Plugins` choice, so on 3.10.1 a copied folder would not be listed and
+  `install.sh` went to `/sdcard/Synths`. With open-mpc's main merged in and `tools_ref` re-pinned (2f9e345), the
+  workflow's packaging step run locally gives both a `plugin.json` per zip and a `-mpc-sdk.zip` (one folder,
+  `x-arm32.so` + `x-arm64.so`), `catalog_check.py --catalog` OK. A port that pins old tools should check its zip for
+  `plugin.json` before telling 3.10.1 users it installs.
+- Philtre's Serum 2 import writes the plugin path of a 3.10.1 Gen1 install by default (`/sdcard/VST2 Plugins/...`) and
+  takes `--reference <device-saved .xpl>` to copy the device's own `<PLUGIN>` line, as docs/SDK-PORTING.md advises.
+

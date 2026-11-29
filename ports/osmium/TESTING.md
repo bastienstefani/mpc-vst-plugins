@@ -17,8 +17,10 @@ The skin in these checks was drawn by Playwright 1.63 with its Chromium, not by 
 (Docker Hub was rate-limited from the build machine); `build_port.sh` uses the image.
 
 ## On the device (MPC Live II, to do)
-Install: copy `Osmium-0.1.0-mpc-armv7.zip` to the MPC, unzip it and run `./install.sh` as root (it stops MPC, backs up
-`MPC.settings`, registers the plugin and starts MPC again), or drop the zip into the MPC plugin installer app.
+Install: on MPC OS 3.10.1+, copy the folder of `Osmium-<version>-mpc-sdk.zip` into `/sdcard/VST2 Plugins/` and restart MPC
+(README, "Install"); before 3.10.1, copy `Osmium-<version>-mpc-armv7.zip` to the MPC, unzip it and run `./install.sh` as
+root (it stops MPC, backs up `MPC.settings`, registers the plugin and starts MPC again), or drop the zip into the MPC
+plugin installer app.
 
 | # | Check | How | Expect |
 |---|---|---|---|
